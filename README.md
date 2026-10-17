@@ -139,8 +139,8 @@ The launcher is skipped during bot runs.
 `scan` commands search guest memory for game state the way a cheat tool does,
 with the bot doing the moving (`src/host/api/memscan.c`;
 `tools/autoplay/findpos.txt` is a first attempt at the player position).
-Menus only react while the game is the active application, so the
-screen-aware commands bring it to the front.
+The game does not need to be in front: it is never told that it lost the
+focus, so the bot keeps playing while you work in other apps.
 
 ## Tests
 

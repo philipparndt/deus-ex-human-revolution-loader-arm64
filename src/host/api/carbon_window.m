@@ -1105,13 +1105,21 @@ void cb_window_module_init(void) {
     class_replaceMethod(c, @selector(initWithWindowRef:), (IMP)ns_initWithWindowRef, "@@:^v");
     class_replaceMethod(c, @selector(windowRef), (IMP)ns_windowRef, "^v@:");
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    // Autoplay: the game must never see its window lose focus (the player works in
+    // another app). On kEventWindowDeactivated it stops reading the keyboard and
+    // mouse until the application is activated again, which autoplay hides too:
+    // the window stays active for the game, and becoming key again is no news.
     [nc addObserverForName:NSWindowDidBecomeKeyNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
       CBWindow *w = cb_window_for_ns(n.object);
+      if (!w || (cb_bot && w->told_active)) return;
+      w->told_active = true;
       send_window_event(w, kEventWindowActivated, nil);
       send_window_event(w, kEventWindowFocusAcquired, nil);
     }];
     [nc addObserverForName:NSWindowDidResignKeyNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
       CBWindow *w = cb_window_for_ns(n.object);
+      if (!w || cb_bot) return;
+      w->told_active = false;
       send_window_event(w, kEventWindowFocusRelinquish, nil);
       send_window_event(w, kEventWindowDeactivated, nil);
     }];

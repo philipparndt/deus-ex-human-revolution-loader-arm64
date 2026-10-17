@@ -31,8 +31,8 @@
 // DXH_AUTOPLAY_HANG (seconds without a frame before exiting with 86, default 120,
 // 0 = off), DXH_AUTOPLAY_SHOTS (seconds between automatic screenshots, 0 = off),
 // DXH_AUTOPLAY_RECORD=<file> (record the player's input; works without a script).
-// Menus only react while the game is the active application: screen-aware
-// commands bring it to the front.
+// The game never needs to be in front: it is not told when it loses the focus
+// (carbon_event.m, carbon_window.m), so the player can work in other apps.
 #import "carbon_internal.h"
 #include "autoplay_vision.h"
 #include "cpu.h"
@@ -459,16 +459,8 @@ static void click_at(double fx, double fy) {
 
 // Activate the menu entry or button with this text: click it, check that the
 // screen moved on, try again (Return on the hovered entry as the second way).
-static void activate_app(void) {
-    // menus only react while the game is the active application
-    cb_on_main(^{
-      if (!NSApp.isActive) [NSApp activateIgnoringOtherApps:YES];
-    });
-}
-
 static bool menu_choose(const char *text, double timeout) {
     struct vision v;
-    activate_app();
     const struct vision_text *x;
     for (int attempt = 0; attempt < 4; attempt++) {
         if (!wait_text(text, attempt ? 5 : timeout, &v, &x)) {
@@ -645,14 +637,12 @@ static enum state handle_screen(void) {
         break;
     case ST_PAUSE:
         stats.pauses++;
-        activate_app();
-        tap(kVK_Escape); // back to the game
+            tap(kVK_Escape); // back to the game
         sleep_s(1);
         break;
     case ST_PROMPT:
         stats.prompts++;
-        activate_app();
-        tap(kVK_Space);
+            tap(kVK_Space);
         sleep_s(1);
         break;
     case ST_UNKNOWN: { // intro texts, pop-ups (tutorial, terminal, conversation): wait; in play close them
@@ -665,8 +655,7 @@ static enum state handle_screen(void) {
         }
         if (++streak >= 3 && (stats.game_secs > 0 || cb_now() - since > 20)) {
             streak = 0;
-            activate_app();
-            tap(kVK_Escape);
+                    tap(kVK_Escape);
             sleep_s(1);
         }
         break;
@@ -689,6 +678,12 @@ static bool start_game(double timeout) {
     int in_game = 0;
     while (cb_now() < end) {
         enum state s = handle_screen();
+        // intro logos and movies skip with a click; the legal text at the start does not
+        if ((s == ST_UNKNOWN || s == ST_LOADING) && !stats.menus && !stats.in_game_since &&
+            last_screen.brightness > 2 && !vision_find(&last_screen, "trademarks")) {
+                    click_at(0.02, 0.98);
+            LOGI("bot: intro: click to skip");
+        }
         in_game = s == ST_GAME ? in_game + 1 : 0;
         if (in_game >= 2) { // twice in a row: not a frame of the menu fading out
             LOGI("bot: in game after %.0f s", cb_now() - stats.start);
@@ -731,7 +726,9 @@ static void explore(double secs) {
         key_event((unsigned short)key_code(k), false);
         if (have && vision_look(&b, false, 1) && vision_diff(a.thumb, b.thumb) < 3.0) {
             stats.stuck++;
-            LOGI("bot: stuck (picture unchanged), turning");
+            LOGI("bot: stuck (picture unchanged), using and turning");
+            tap(kVK_ANSI_E); // doors, ladders (a conversation or terminal is closed as a pop-up)
+            sleep_s(1);
             tap(kVK_Space);
             look(frand(0.5, 1.0) * (rnd() % 2 ? 1 : -1) * 2400, 0, 0.6);
             key_event((unsigned short)key_code(rnd() % 2 ? "a" : "d"), true);

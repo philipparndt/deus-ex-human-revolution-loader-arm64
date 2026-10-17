@@ -188,6 +188,7 @@ OSStatus cb_hiobject_construct(CBObject *o, NSString *classID, gaddr_t initEvent
     int cf_refs; // Carbon/CF retain count of the WindowRef (CFRetain/CFRelease)
     bool visible;
     bool blank_logged; // kept hidden as a display blanker (carbon_window.m)
+    bool told_active;  // the game got kEventWindowActivated (carbon_window.m)
 }
 @end
 CBWindow *cb_window_for_ns(NSWindow *w);

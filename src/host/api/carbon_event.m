@@ -132,7 +132,8 @@ void cb_app_init(void) {
         if (cb_game_icon()) [NSApp setApplicationIconImage:cb_game_icon()];
         cb_menu_module_init();
         if (![[NSRunningApplication currentApplication] isFinishedLaunching]) [NSApp finishLaunching];
-        [NSApp activateIgnoringOtherApps:YES];
+        // autoplay runs in the background: the player keeps working in other apps
+        if (!getenv("DXH_AUTOPLAY") || !*getenv("DXH_AUTOPLAY")) [NSApp activateIgnoringOtherApps:YES];
         cb_window_module_init();
         app_notifications();
         gaddr_t nsapp = hostsym_lookup("_NSApp");
