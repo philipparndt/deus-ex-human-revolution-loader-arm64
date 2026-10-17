@@ -97,11 +97,27 @@ read the old one; client-side arrays go through the ring buffer.
 texture swizzles, `GL_TEXTURE_COMPARE_MODE` → comparison samplers. Renderbuffers
 are textures too.
 
-**Shader compilation.** `glProgramStringARB` translates immediately and queues
-the Metal compile on a worker pool; most programs arrive in the loading screen,
-so compiles finish before their first draw. A draw whose function is not
-ready waits (rare). Compiled pipelines go into an `MTLBinaryArchive` in the
-user's cache directory, so even pipeline creation is cached across runs.
+**Shader compilation** (`mgl_shaders.m`). `glProgramStringARB` only hashes the
+text; translation and the Metal compile run in the background, several
+programs per library (batches are about 4x cheaper per shader). A draw whose
+shader, specialized function or pipeline is not ready is skipped (pop-in
+instead of a stall; `DXH_METAL_WAIT=1` waits). The cache directory
+(`DXH_METAL_CACHE`, default `~/Library/Caches/dxhost/mgl`) keeps:
+
+- the batch sources and an index, so later runs compile the very same text,
+  which Metal answers from its own (shared, size-limited) cache;
+- `programs`: every program text seen, and `pipelines`: every pipeline key
+  (by program text hashes). At start a background warm-up translates all
+  recorded programs and loads their batches, then the render thread builds the
+  recorded pipelines a few per frame, so areas seen before draw at once;
+- `<batch>.metallib`, built by `make metal-precompile` (`dxhost
+  --metal-precompile [dump dirs]`) with the offline Metal compiler: these load
+  without compiling and do not depend on Metal's cache. Without the toolchain
+  the command still compiles everything once into Metal's cache.
+
+Menu bot run with a cold Metal cache: 301k draws skipped waiting for programs
+on the first run; after `make metal-precompile` (4668 programs, 292 metallibs,
+about 90 s on an M1 Max) 46.
 
 **Present.** `CGLFlushDrawable` blits the default framebuffer (flipped,
 scaled: the render scale / HUD logic of `gl_scale.c` moves here) to a

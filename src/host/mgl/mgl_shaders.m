@@ -11,10 +11,13 @@
 // depend on timing. So batch sources are kept in a cache directory
 // (DXH_METAL_CACHE, default ~/Library/Caches/dxhost/mgl, "0" = off) with an
 // index from each shader's MSL hash to its batch: later runs compile the very
-// same batch text, which Metal answers from its cache.
+// same batch text, which Metal answers from its cache. Metal's cache is shared
+// and evicts, so dxhost --metal-precompile also builds <batch>.metallib files
+// with the offline Metal compiler (if installed); those load without compiling.
 #include "mgl.h"
 
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <stdatomic.h>
 #include <unistd.h>
 
@@ -64,6 +67,88 @@ static size_t idx_cap, idx_n;
 static struct mgl_batch *batches[BATCH_BUCKETS];
 static char cache_dir[1024];
 static bool cache_on;
+static bool offline; // dxhost --metal-precompile
+
+// Program texts seen in any run ("programs" in the cache directory): hashes of
+// the recorded ones, so each text is appended once.
+static uint64_t *known;
+static size_t known_cap, known_n;
+static bool known_add(uint64_t h) { // false: already known
+    if (!h) h = 1;
+    if ((known_n + 1) * 2 > known_cap) {
+        size_t oc = known_cap, nc = oc ? oc * 2 : 16384;
+        uint64_t *o = known;
+        known = calloc(nc, sizeof *known), known_cap = nc, known_n = 0;
+        for (size_t i = 0; i < oc; i++)
+            if (o[i]) known_add(o[i]);
+        free(o);
+    }
+    size_t i = h & (known_cap - 1);
+    while (known[i] && known[i] != h) i = (i + 1) & (known_cap - 1);
+    if (known[i]) return false;
+    known[i] = h, known_n++;
+    return true;
+}
+
+const char *mgl_cache_dir(void) { return cache_on ? cache_dir : NULL; }
+
+static dispatch_queue_t writer_queue(void) {
+    static dispatch_queue_t q;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        q = dispatch_queue_create("mgl cache writer",
+                                  dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+    });
+    return q;
+}
+
+void mgl_cache_append(const char *name, const void *header, size_t hlen, const void *data, size_t len) {
+    if (!cache_on || !len) return;
+    char *path = malloc(1100);
+    snprintf(path, 1100, "%s/%s", cache_dir, name);
+    void *h = hlen ? malloc(hlen) : NULL, *d = malloc(len);
+    if (hlen) memcpy(h, header, hlen);
+    memcpy(d, data, len);
+    dispatch_async(writer_queue(), ^{
+        int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (fd >= 0) {
+            struct stat st;
+            bool ok = true;
+            if (hlen && !fstat(fd, &st) && st.st_size == 0) ok = write(fd, h, hlen) == (ssize_t)hlen;
+            if (ok && write(fd, d, len) != (ssize_t)len) ok = false;
+            if (!ok) LOGE("mgl: cannot write %s", path);
+            close(fd);
+        }
+        free(path), free(h), free(d);
+    });
+}
+
+// Reads the recorded programs; fn(text, len) per record (text NUL-terminated).
+static int programs_read(void (^fn)(const char *text, uint32_t len)) {
+    char path[1100];
+    snprintf(path, sizeof path, "%s/programs", cache_dir);
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    int n = 0;
+    unsigned long long h;
+    unsigned len;
+    while (fscanf(f, "P %llx %u", &h, &len) == 2 && fgetc(f) == '\n') {
+        char *t = malloc(len + 1);
+        if (fread(t, 1, len, f) != len) {
+            free(t);
+            break;
+        }
+        t[len] = 0;
+        fgetc(f); // newline after the text
+        fn(t, len);
+        free(t);
+        n++;
+    }
+    fclose(f);
+    return n;
+}
+
+static void *warm_thread(void *arg);
 
 static struct mgl_batch *batch_get(uint64_t id) {
     struct mgl_batch *b = batches[id & (BATCH_BUCKETS - 1)];
@@ -122,7 +207,25 @@ static void cache_init(void) {
         while (fscanf(f, "%llx %llx %d", &msl, &id, &member) == 3) idx_put(msl, batch_get(id), member), n++;
         fclose(f);
     }
-    LOGI("mgl: shader cache %s: %d shaders", cache_dir, n);
+    __block int np = 0;
+    programs_read(^(const char *t, uint32_t len) {
+      known_add(text_hash((const uint8_t *)t, len));
+      np++;
+    });
+    LOGI("mgl: shader cache %s: %d shaders, %d recorded programs", cache_dir, n, np);
+    // DXH_METAL_WARM=0: no background warm-up of the recorded programs and pipelines
+    const char *w = getenv("DXH_METAL_WARM");
+    if (np && !offline && !(w && !strcmp(w, "0"))) {
+        pthread_t t;
+        pthread_create(&t, NULL, warm_thread, NULL);
+        pthread_detach(t);
+    }
+}
+
+// With compile_lock held.
+static void ensure_cache(void) {
+    static bool ready;
+    if (!ready) ready = true, cache_init();
 }
 
 static void cache_store(NSString *src, uint64_t id, struct mgl_shader **list, int n) {
@@ -236,6 +339,7 @@ static void start_workers(void) {
     int n = 3;
     const char *e = getenv("DXH_METAL_COMPILERS"); // background compile threads (0 = compile at first draw)
     if (e) n = atoi(e);
+    else if (offline) n = (int)NSProcessInfo.processInfo.activeProcessorCount;
     background_compilers = n;
     for (int i = 0; i < n; i++) {
         pthread_t t;
@@ -301,10 +405,14 @@ static void load_batch(struct mgl_batch *b) {
     id<MTLLibrary> lib = nil;
     @autoreleasepool {
         char path[1100];
-        snprintf(path, sizeof path, "%s/%016llx.metal", cache_dir, (unsigned long long)b->id);
-        NSString *src = [NSString stringWithContentsOfFile:@(path) encoding:NSUTF8StringEncoding error:nil];
-        if (src) lib = compile_source(src, 0, 0);
-        else LOGE("mgl: shader cache: %s missing", path);
+        snprintf(path, sizeof path, "%s/%016llx.metallib", cache_dir, (unsigned long long)b->id);
+        if (!access(path, R_OK)) lib = [mgl_dev newLibraryWithURL:[NSURL fileURLWithPath:@(path)] error:nil];
+        if (!lib) {
+            snprintf(path, sizeof path, "%s/%016llx.metal", cache_dir, (unsigned long long)b->id);
+            NSString *src = [NSString stringWithContentsOfFile:@(path) encoding:NSUTF8StringEncoding error:nil];
+            if (src) lib = compile_source(src, 0, 0);
+            else LOGE("mgl: shader cache: %s missing", path);
+        }
     }
     pthread_mutex_lock(&compile_lock);
     b->lib = lib;
@@ -381,6 +489,16 @@ static void *compile_worker(void *arg) {
     return arg;
 }
 
+// Ready without asking for it (warm-up): resolves a loaded batch, never queues.
+bool mgl_shader_poll(struct mgl_shader *sh) {
+    if (__atomic_load_n(&sh->state, __ATOMIC_ACQUIRE) == SH_DONE) return !sh->failed && sh->lib;
+    pthread_mutex_lock(&compile_lock);
+    resolve_batch(sh);
+    bool ok = sh->state == SH_DONE && !sh->failed && sh->lib;
+    pthread_mutex_unlock(&compile_lock);
+    return ok;
+}
+
 // A draw needs this shader. Not compiled yet: by default the draw is skipped and
 // the shader compiled next in the background (objects appear a little later on
 // the first run, frames keep going); DXH_METAL_WAIT=1 waits like OpenGL does.
@@ -440,8 +558,7 @@ static void translate(struct mgl_shader *sh, char *text) {
     free(text);
     uint64_t mh = msl ? text_hash((const uint8_t *)msl, strlen(msl)) : 0;
     pthread_mutex_lock(&compile_lock);
-    static bool cache_ready;
-    if (!cache_ready) cache_ready = true, cache_init();
+    ensure_cache();
     sh->info = info;
     sh->msl = msl;
     sh->msl_hash = mh;
@@ -452,7 +569,12 @@ static void translate(struct mgl_shader *sh, char *text) {
     } else {
         sh->state = SH_QUEUED;
         struct idx_ent *e = idx_find(sh->msl_hash);
-        if (e && !e->b->failed) {
+        if (e && !e->b->failed && offline) {
+            // precompiling: already in the cache
+            free(sh->msl);
+            sh->msl = NULL;
+            __atomic_store_n(&sh->state, SH_DONE, __ATOMIC_RELEASE);
+        } else if (e && !e->b->failed) {
             sh->batch = e->b;
             if (!e->b->state) e->b->state = SH_QUEUED, batch_queue_push(e->b, sh->urgent);
             resolve_batch(sh);
@@ -464,9 +586,19 @@ static void translate(struct mgl_shader *sh, char *text) {
     pthread_mutex_unlock(&compile_lock);
 }
 
-// The shader for a program text: translated once (in the background), then
-// compiled in the background or loaded from the batch cache.
-struct mgl_shader *mgl_shader_for(const char *text, uint32_t len) {
+struct mgl_shader *mgl_shader_lookup(uint64_t h, uint32_t len) {
+    pthread_mutex_lock(&compile_lock);
+    struct mgl_shader *sh = sh_table[h & (SH_BUCKETS - 1)];
+    while (sh && (sh->hash != h || sh->len != len)) sh = sh->next;
+    pthread_mutex_unlock(&compile_lock);
+    return sh;
+}
+
+// The shader for a program text: translated once (in the background, or right
+// here with sync), then compiled in the background or loaded from the batch
+// cache. New texts are recorded for the warm-up of later runs and for
+// dxhost --metal-precompile.
+static struct mgl_shader *shader_get(const char *text, uint32_t len, bool sync) {
     uint64_t h = text_hash((const uint8_t *)text, len);
     pthread_mutex_lock(&compile_lock);
     struct mgl_shader *sh = sh_table[h & (SH_BUCKETS - 1)];
@@ -481,7 +613,17 @@ struct mgl_shader *mgl_shader_for(const char *text, uint32_t len) {
     sh->state = SH_TRANSLATING;
     sh->next = sh_table[h & (SH_BUCKETS - 1)];
     sh_table[h & (SH_BUCKETS - 1)] = sh;
+    ensure_cache();
+    bool record = cache_on && known_add(h);
     pthread_mutex_unlock(&compile_lock);
+    if (record) {
+        char head[64];
+        int hn = snprintf(head, sizeof head, "P %016llx %u\n", (unsigned long long)h, len);
+        char *rec = malloc(hn + len + 1);
+        memcpy(rec, head, hn), memcpy(rec + hn, text, len), rec[hn + len] = '\n';
+        mgl_cache_append("programs", NULL, 0, rec, hn + len + 1);
+        free(rec);
+    }
     static const char *dump = (const char *)-1;
     if (dump == (const char *)-1) dump = getenv("DXH_METAL_DUMP"); // directory for program texts
     if (dump) {
@@ -490,17 +632,154 @@ struct mgl_shader *mgl_shader_for(const char *text, uint32_t len) {
         FILE *f = fopen(path, "w");
         if (f) fwrite(text, 1, len, f), fclose(f);
     }
+    char *copy = malloc(len + 1);
+    memcpy(copy, text, len);
+    copy[len] = 0;
+    if (sync) {
+        translate(sh, copy);
+        return sh;
+    }
     static dispatch_queue_t q;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         q = dispatch_queue_create("mgl translate", dispatch_queue_attr_make_with_qos_class(
                                                        DISPATCH_QUEUE_CONCURRENT, QOS_CLASS_USER_INITIATED, 0));
     });
-    char *copy = malloc(len + 1);
-    memcpy(copy, text, len);
-    copy[len] = 0;
     dispatch_async(q, ^{
         translate(sh, copy);
     });
     return sh;
+}
+
+struct mgl_shader *mgl_shader_for(const char *text, uint32_t len) { return shader_get(text, len, false); }
+
+// --- warm-up and precompiling ------------------------------------------------------------------
+// Background thread at startup: every recorded program is translated and its
+// cached batch loaded (or compiled), so areas seen in earlier runs draw at once;
+// then the recorded pipelines are queued for the render thread.
+static void *warm_thread(void *arg) {
+    pthread_setname_np("mgl warm-up");
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    NSMutableArray<NSData *> *texts = [NSMutableArray new];
+    programs_read(^(const char *t, uint32_t len) {
+      [texts addObject:[NSData dataWithBytes:t length:len]];
+    });
+    int n = (int)texts.count;
+    dispatch_apply(n, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^(size_t i) {
+      @autoreleasepool {
+          shader_get(texts[i].bytes, (uint32_t)texts[i].length, true);
+      }
+    });
+    LOGI("mgl: warm-up: %d recorded programs queued in %.0f ms", n, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6);
+    mgl_pipelines_warm_load();
+    return arg;
+}
+
+static int run_tool(NSArray<NSString *> *args) {
+    NSTask *t = [NSTask new];
+    t.executableURL = [NSURL fileURLWithPath:@"/usr/bin/xcrun"];
+    t.arguments = args;
+    t.standardOutput = t.standardError = [NSFileHandle fileHandleWithNullDevice];
+    if (![t launchAndReturnError:nil]) return -1;
+    [t waitUntilExit];
+    return t.terminationStatus;
+}
+
+// <batch>.metallib for every cached batch source that has none, with the
+// offline Metal compiler (Xcode / xcodebuild -downloadComponent MetalToolchain).
+static void build_metallibs(void) {
+    if (run_tool(@[ @"-sdk", @"macosx", @"-f", @"metal" ])) {
+        printf("metal-precompile: no offline Metal compiler (xcrun metal); later runs rely on Metal's own shader cache\n");
+        return;
+    }
+    NSMutableArray<NSString *> *todo = [NSMutableArray new];
+    NSString *dir = @(cache_dir);
+    for (NSString *f in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:dir error:nil]) {
+        if (![f hasSuffix:@".metal"]) continue;
+        NSString *lib = [[dir stringByAppendingPathComponent:f.stringByDeletingPathExtension] stringByAppendingPathExtension:@"metallib"];
+        if (![[NSFileManager defaultManager] fileExistsAtPath:lib]) [todo addObject:f.stringByDeletingPathExtension];
+    }
+    if (!todo.count) return;
+    __block _Atomic int done = 0, failed = 0;
+    int n = (int)todo.count;
+    printf("metal-precompile: building %d metallibs\n", n);
+    dispatch_apply(n, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+      @autoreleasepool {
+          NSString *base = [dir stringByAppendingPathComponent:todo[i]];
+          NSString *src = [base stringByAppendingPathExtension:@"metal"], *air = [base stringByAppendingPathExtension:@"air"];
+          NSString *tmp = [base stringByAppendingFormat:@".%d.tmp", (int)getpid()];
+          bool ok = !run_tool(@[ @"-sdk", @"macosx", @"metal", @"-w", @"-fno-fast-math", @"-c", src, @"-o", air ]) &&
+                    !run_tool(@[ @"-sdk", @"macosx", @"metallib", air, @"-o", tmp ]) &&
+                    !rename(tmp.UTF8String, [base stringByAppendingPathExtension:@"metallib"].UTF8String);
+          unlink(air.UTF8String), unlink(tmp.UTF8String);
+          if (!ok) atomic_fetch_add(&failed, 1);
+          int d = atomic_fetch_add(&done, 1) + 1;
+          if (d % 16 == 0 || d == n) {
+              printf("\r  %d/%d metallibs (%d failed)", d, n, (int)failed);
+              fflush(stdout);
+          }
+      }
+    });
+    printf("\n");
+}
+
+int mgl_precompile_main(int argc, char **argv) {
+    @autoreleasepool {
+        offline = true;
+        mgl_init();
+        pthread_mutex_lock(&compile_lock);
+        ensure_cache();
+        pthread_mutex_unlock(&compile_lock);
+        if (!cache_on) {
+            fprintf(stderr, "metal-precompile: the shader cache is off (DXH_METAL_CACHE=0)\n");
+            return 1;
+        }
+        uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        // recorded programs, then dumps (DXH_METAL_DUMP / DXH_GLPROG_STATS directories);
+        // texts from dumps are recorded as well, for the warm-up of the next game run
+        NSMutableArray<NSData *> *texts = [NSMutableArray new];
+        int recorded = programs_read(^(const char *t, uint32_t len) {
+          [texts addObject:[NSData dataWithBytes:t length:len]];
+        });
+        for (int i = 0; i < argc; i++) {
+            NSArray<NSString *> *files = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:@(argv[i]) error:nil];
+            if (!files) fprintf(stderr, "metal-precompile: cannot read %s\n", argv[i]);
+            for (NSString *f in files) {
+                if (![f hasSuffix:@".txt"]) continue;
+                NSData *d = [NSData dataWithContentsOfFile:[@(argv[i]) stringByAppendingPathComponent:f]];
+                if (d.length > 10 && !memcmp(d.bytes, "!!ARB", 5)) [texts addObject:d];
+            }
+        }
+        int n = (int)texts.count;
+        struct mgl_shader **list = calloc(n ? n : 1, sizeof *list);
+        // translate on all cores; the compile threads pick the shaders up as batches
+        dispatch_apply(n, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+          @autoreleasepool {
+              list[i] = shader_get(texts[i].bytes, (uint32_t)texts[i].length, true);
+          }
+        });
+        printf("metal-precompile: %d programs (%d recorded, %d from dumps), cache %s\n", n, recorded, n - recorded,
+               cache_dir);
+        for (int last = -1;;) {
+            int done = 0, failed = 0;
+            pthread_mutex_lock(&compile_lock);
+            for (int i = 0; i < n; i++)
+                if (list[i]->state == SH_DONE) done++, failed += list[i]->failed;
+            pthread_mutex_unlock(&compile_lock);
+            if (done != last) {
+                printf("\r  %d/%d ready (%d failed), %llu compiled in %llu libraries", done, n, failed,
+                       (unsigned long long)mgl_compile_shaders, (unsigned long long)mgl_compile_libs);
+                fflush(stdout);
+                last = done;
+            }
+            if (done == n) break;
+            usleep(250000);
+        }
+        dispatch_sync(writer_queue(), ^{}); // the cache files are complete
+        printf("\n");
+        build_metallibs();
+        printf("metal-precompile: done in %.1f s\n", (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e9);
+    }
+    return 0;
 }

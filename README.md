@@ -90,6 +90,10 @@ Useful environment variables:
 | `DXH_GL_REALMAP=1` | map write-only GL buffers in the driver again (default: upload written ranges, no GPU wait) |
 | `DXH_WINDUMP=1` | log all windows' visibility after window operations |
 | `DXH_NO_PATCHES=1` | do not apply the game fixes in `src/host/patches.c` |
+| `DXH_METAL=1` | draw with the Metal renderer (`make run-metal`, see `docs/METAL.md`) |
+| `DXH_METAL_CACHE=path\|0` | Metal shader cache, recorded programs and pipelines (default `~/Library/Caches/dxhost/mgl`; `0` = off); `make metal-precompile` compiles everything recorded into it |
+| `DXH_METAL_WARM=0` | no background warm-up of the recorded programs and pipelines at start |
+| `DXH_METAL_WAIT=1` | draws wait for shaders and pipelines still compiling (like OpenGL) instead of being skipped |
 
 Native CPU core (`build/arm64-dxcpu`):
 

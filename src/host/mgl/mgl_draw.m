@@ -294,6 +294,115 @@ static struct pipe_slot {
 } *pipes;
 static pthread_mutex_t pipe_lock = PTHREAD_MUTEX_INITIALIZER;
 
+// --- recorded pipelines ("pipelines" in the shader cache directory) ------------------------------
+// Every pipeline built is recorded by its programs' text hashes and the rest of
+// its key; later runs build the recorded ones a few per frame once their shaders
+// are loaded (mgl_pipelines_warm_step), before the game draws with them.
+struct pipe_rec {
+    uint64_t vh, fh;              // program text hashes
+    uint32_t vlen, flen;
+    struct pipe_key k;            // serials zero
+};
+static const char pipe_magic[4] = {'M', 'G', 'L', 'P'};
+static uint64_t *rec_seen;        // record hashes (under pipe_lock)
+static size_t rec_cap, rec_n;
+static struct pipe_rec *warm;     // recorded, not built yet (render thread after loading)
+static _Atomic int warm_n;
+static int warm_cursor;
+
+static bool rec_add(uint64_t h) { // false: seen before; with pipe_lock held
+    if (!h) h = 1;
+    if ((rec_n + 1) * 2 > rec_cap) {
+        size_t oc = rec_cap, nc = oc ? oc * 2 : 8192;
+        uint64_t *o = rec_seen;
+        rec_seen = calloc(nc, sizeof *rec_seen), rec_cap = nc, rec_n = 0;
+        for (size_t i = 0; i < oc; i++)
+            if (o[i]) rec_add(o[i]);
+        free(o);
+    }
+    size_t i = h & (rec_cap - 1);
+    while (rec_seen[i] && rec_seen[i] != h) i = (i + 1) & (rec_cap - 1);
+    if (rec_seen[i]) return false;
+    rec_seen[i] = h, rec_n++;
+    return true;
+}
+
+static uint64_t key_hash(const void *p, size_t n);
+
+static void record_pipeline(struct mgl_shader *vp, struct mgl_shader *fp, const struct pipe_key *k) {
+    if (!mgl_cache_dir()) return;
+    struct pipe_rec r;
+    memset(&r, 0, sizeof r);
+    r.vh = vp->hash, r.fh = fp->hash, r.vlen = vp->len, r.flen = fp->len;
+    r.k = *k;
+    r.k.vp = r.k.fp = 0;
+    pthread_mutex_lock(&pipe_lock);
+    bool add = rec_add(key_hash(&r, sizeof r));
+    pthread_mutex_unlock(&pipe_lock);
+    if (!add) return;
+    uint32_t head[2];
+    memcpy(head, pipe_magic, 4);
+    head[1] = (uint32_t)sizeof r; // version: a changed key layout makes old records unreadable
+    mgl_cache_append("pipelines", head, sizeof head, &r, sizeof r);
+}
+
+void mgl_pipelines_warm_load(void) {
+    const char *dir = mgl_cache_dir();
+    if (!dir) return;
+    char path[1100];
+    snprintf(path, sizeof path, "%s/pipelines", dir);
+    NSData *d = [NSData dataWithContentsOfFile:@(path)];
+    uint32_t head[2];
+    if (d.length < sizeof head) return;
+    memcpy(head, d.bytes, sizeof head);
+    if (memcmp(head, pipe_magic, 4) || head[1] != sizeof(struct pipe_rec)) {
+        LOGI("mgl: recorded pipelines are from another version, ignored");
+        [[NSFileManager defaultManager] removeItemAtPath:@(path) error:nil];
+        return;
+    }
+    size_t n = (d.length - sizeof head) / sizeof(struct pipe_rec);
+    struct pipe_rec *recs = malloc((n ? n : 1) * sizeof *recs);
+    memcpy(recs, (const uint8_t *)d.bytes + sizeof head, n * sizeof *recs);
+    pthread_mutex_lock(&pipe_lock);
+    for (size_t i = 0; i < n; i++) rec_add(key_hash(&recs[i], sizeof recs[i]));
+    warm = recs;
+    pthread_mutex_unlock(&pipe_lock);
+    atomic_store(&warm_n, (int)n);
+    LOGI("mgl: warm-up: %zu recorded pipelines", n);
+}
+
+static id<MTLRenderPipelineState> pipeline(struct mgl_ctx *c, struct mgl_shader *vp, struct mgl_shader *fp,
+                                           const struct pipe_key *k);
+static id<MTLFunction> shader_fn(struct mgl_shader *p, int slot);
+
+// Render thread, once per frame: builds a few recorded pipelines whose shaders
+// are ready (asynchronously, like the draws' own).
+void mgl_pipelines_warm_step(void) {
+    int n = atomic_load(&warm_n);
+    if (!n) return;
+    for (int checks = 0, builds = 0; checks < 64 && builds < 8 && n > 0; checks++) {
+        if (warm_cursor >= n) warm_cursor = 0;
+        struct pipe_rec *r = &warm[warm_cursor];
+        struct mgl_shader *vs = mgl_shader_lookup(r->vh, r->vlen), *fs = mgl_shader_lookup(r->fh, r->flen);
+        bool drop = !vs || !fs || (vs->state == SH_DONE && vs->failed) || (fs->state == SH_DONE && fs->failed);
+        if (!drop && mgl_shader_poll(vs) && mgl_shader_poll(fs) && shader_fn(vs, 0) &&
+            shader_fn(fs, r->k.alpha_func)) {
+            struct pipe_key k = r->k;
+            k.vp = vs->serial, k.fp = fs->serial;
+            @autoreleasepool {
+                pipeline(NULL, vs, fs, &k);
+            }
+            builds++;
+            drop = true;
+        }
+        if (drop) warm[warm_cursor] = warm[--n];
+        else warm_cursor++;
+    }
+    atomic_store(&warm_n, n);
+    if (!n) LOGI("mgl: warm-up: recorded pipelines built");
+}
+
+
 static uint64_t key_hash(const void *p, size_t n) {
     const uint8_t *b = p;
     uint64_t h = 1469598103934665603ull;
@@ -331,16 +440,45 @@ static MTLBlendOperation blend_op(GLenum e) {
     }
 }
 
-static id<MTLFunction> fragment_fn(struct mgl_shader *p, int alpha_func) {
-    if (!p->fn[alpha_func]) {
-        MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
-        int v = alpha_func;
-        [cv setConstantValue:&v type:MTLDataTypeInt atIndex:0];
-        NSError *e = nil;
-        p->fn[alpha_func] = [p->lib newFunctionWithName:@(p->fn_name) constantValues:cv error:&e];
-        if (!p->fn[alpha_func]) LOGE("mgl: shader %u: %s", p->serial, e.localizedDescription.UTF8String);
-    }
-    return p->fn[alpha_func];
+// A shader's function for a pipeline (slot 0 = vertex, fragment: the alpha test
+// function). Fragment functions are specialized per alpha test function, which
+// compiles: a missing one is made on a background queue and nil returned
+// meanwhile (the draw is skipped, as while a pipeline is built). Shaders from the
+// compile threads come with the alpha-test-off variant, cached batches do not.
+static pthread_mutex_t fn_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static id<MTLFunction> shader_fn(struct mgl_shader *p, int slot) {
+    pthread_mutex_lock(&fn_lock);
+    id<MTLFunction> f = p->fn[slot];
+    bool start = !f && !(p->fn_pending >> slot & 1);
+    if (start) p->fn_pending |= 1u << slot;
+    pthread_mutex_unlock(&fn_lock);
+    if (!start) return f;
+    static dispatch_queue_t q;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        q = dispatch_queue_create("mgl functions", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_CONCURRENT,
+                                                                                            QOS_CLASS_USER_INITIATED, 0));
+    });
+    dispatch_async(q, ^{
+      @autoreleasepool {
+          NSError *e = nil;
+          id<MTLFunction> nf;
+          if (p->info.vertex) {
+              nf = [p->lib newFunctionWithName:@(p->fn_name)];
+          } else {
+              MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+              int v = slot;
+              [cv setConstantValue:&v type:MTLDataTypeInt atIndex:0];
+              nf = [p->lib newFunctionWithName:@(p->fn_name) constantValues:cv error:&e];
+          }
+          if (!nf) LOGE("mgl: shader %u: %s", p->serial, e ? e.localizedDescription.UTF8String : "function missing");
+          pthread_mutex_lock(&fn_lock);
+          p->fn[slot] = nf; // on failure fn_pending stays set: no retries
+          pthread_mutex_unlock(&fn_lock);
+      }
+    });
+    return nil;
 }
 
 static id<MTLRenderPipelineState> pipeline(struct mgl_ctx *c, struct mgl_shader *vp, struct mgl_shader *fp,
@@ -350,11 +488,12 @@ static id<MTLRenderPipelineState> pipeline(struct mgl_ctx *c, struct mgl_shader 
     for (uint32_t i = 0; i < PIPE_SLOTS; i++) {
         struct pipe_slot *s = &pipes[(h + i) & (PIPE_SLOTS - 1)];
         if (!s->used) {
+            id<MTLFunction> vf = shader_fn(vp, 0), ff = shader_fn(fp, k->alpha_func);
+            if (!vf || !ff) return nil;
             MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
-            if (!vp->fn[0]) vp->fn[0] = [vp->lib newFunctionWithName:@(vp->fn_name)];
-            pd.vertexFunction = vp->fn[0];
-            pd.fragmentFunction = fragment_fn(fp, k->alpha_func);
-            if (!pd.vertexFunction || !pd.fragmentFunction) return nil;
+            pd.vertexFunction = vf;
+            pd.fragmentFunction = ff;
+            record_pipeline(vp, fp, k);
             MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
             for (int a = 0; a < MGL_ATTRIBS; a++) {
                 if (!k->vl.fmt[a]) continue;
@@ -1076,6 +1215,7 @@ MGL_THUNK(CGLFlushDrawable) {
     if (!c) c = mgl_cur();
     uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     @autoreleasepool {
+        mgl_pipelines_warm_step();
         if (c->pending_clear.on) pass_for_draw(c);
         mgl_ensure_default_fb(c);
         struct glshot *req = gl_shot_take();

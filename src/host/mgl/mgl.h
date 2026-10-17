@@ -63,6 +63,7 @@ struct mgl_shader {
     struct arb_info info;
     __strong id<MTLLibrary> lib;
     __strong id<MTLFunction> fn[8]; // vertex: [0]; fragment: per alpha test function
+    uint8_t fn_pending;      // fn[i] being made in the background (mgl_draw.m)
     bool failed;
     int state;               // SH_* (under the compile lock)
     bool urgent;             // a draw is waiting for it
@@ -77,6 +78,19 @@ enum { SH_QUEUED = 1, SH_COMPILING, SH_DONE, SH_TRANSLATING };
 struct mgl_shader *mgl_shader_for(const char *text, uint32_t len); // mgl_shaders.m
 bool mgl_shader_ready(struct mgl_shader *s); // false: not compiled yet (draw skipped)
 extern _Atomic uint64_t mgl_compile_ms, mgl_compile_shaders, mgl_compile_libs;
+struct mgl_shader *mgl_shader_lookup(uint64_t hash, uint32_t len); // NULL if not seen in this run
+bool mgl_shader_poll(struct mgl_shader *s); // ready, without queueing it as urgent
+
+// Persistent cache directory (DXH_METAL_CACHE; NULL = off) and appends to its
+// files from a background queue (header: written first when the file is new).
+const char *mgl_cache_dir(void);
+void mgl_cache_append(const char *name, const void *header, size_t hlen, const void *data, size_t len);
+// Pipelines seen in earlier runs (mgl_draw.m): loaded by the warm-up thread,
+// built a few per frame on the render thread.
+void mgl_pipelines_warm_load(void);
+void mgl_pipelines_warm_step(void);
+// dxhost --metal-precompile [dirs...]: compiles recorded programs (and *.txt dumps) into the cache.
+int mgl_precompile_main(int argc, char **argv);
 
 struct mgl_prog {
     GLuint name;

@@ -150,6 +150,14 @@ run: native-dxcpu
 run-metal: native-dxcpu
 	DXH_METAL=1 DXH_STEAM=$(STEAM) $(DXCPU_DIR)/dxhost "$(HR_APP)"
 
+# Compile every shader program the Metal renderer has seen in earlier runs (and the
+# *.txt program dumps in METAL_DUMPS, e.g. a DXH_METAL_DUMP directory) into its cache,
+# so first visits to an area draw at once. Builds .metallib files if the offline
+# Metal compiler is installed (xcodebuild -downloadComponent MetalToolchain).
+METAL_DUMPS ?=
+metal-precompile: native-dxcpu
+	$(DXCPU_DIR)/dxhost --metal-precompile $(METAL_DUMPS)
+
 run-rosetta: $(ROSETTA_DIR)/dxhost
 	$(ROSETTA_DIR)/dxhost "$(HR_APP)"
 
@@ -167,4 +175,4 @@ build/tools/arb2msl-test: tools/arb2msl/compile_test.m src/host/mtl/arb2msl.c sr
 clean:
 	rm -rf build
 
-.PHONY: all native native-dxcpu run run-metal run-rosetta clean arb2msl-tools
+.PHONY: all native native-dxcpu run run-metal metal-precompile run-rosetta clean arb2msl-tools
