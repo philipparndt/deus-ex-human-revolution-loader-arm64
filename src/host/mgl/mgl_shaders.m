@@ -389,6 +389,18 @@ bool mgl_shader_ready(struct mgl_shader *sh) {
     static int wait = -1;
     if (wait < 0) wait = getenv("DXH_METAL_WAIT") ? atoi(getenv("DXH_METAL_WAIT")) : 0;
     pthread_mutex_lock(&compile_lock);
+    if (sh->state == SH_TRANSLATING) {
+        sh->urgent = true; // queued at the front once translated
+        if (!wait && background_compilers > 0) {
+            pthread_mutex_unlock(&compile_lock);
+            return false;
+        }
+        while (sh->state == SH_TRANSLATING) pthread_cond_wait(&compile_cond, &compile_lock);
+        if (sh->state == SH_DONE) {
+            pthread_mutex_unlock(&compile_lock);
+            return !sh->failed;
+        }
+    }
     resolve_batch(sh);
     if (!wait && background_compilers > 0) {
         if (sh->state == SH_QUEUED && !sh->urgent) {
@@ -419,31 +431,57 @@ bool mgl_shader_ready(struct mgl_shader *sh) {
 
 // The shader for a program text: translated once, then compiled in the
 // background or loaded from the batch cache.
+// Translation and queueing, on a background queue (the game hands over dozens
+// of programs per frame while loading; translating them on its thread cost ~0.6 ms each).
+static void translate(struct mgl_shader *sh, char *text) {
+    char err[256];
+    struct arb_info info;
+    char *msl = arb2msl(text, (int)sh->len, &info, err, sizeof err);
+    free(text);
+    uint64_t mh = msl ? text_hash((const uint8_t *)msl, strlen(msl)) : 0;
+    pthread_mutex_lock(&compile_lock);
+    static bool cache_ready;
+    if (!cache_ready) cache_ready = true, cache_init();
+    sh->info = info;
+    sh->msl = msl;
+    sh->msl_hash = mh;
+    if (!msl) {
+        LOGE("mgl: shader %u: %s", sh->serial, err);
+        sh->failed = true;
+        __atomic_store_n(&sh->state, SH_DONE, __ATOMIC_RELEASE);
+    } else {
+        sh->state = SH_QUEUED;
+        struct idx_ent *e = idx_find(sh->msl_hash);
+        if (e && !e->b->failed) {
+            sh->batch = e->b;
+            if (!e->b->state) e->b->state = SH_QUEUED, batch_queue_push(e->b, sh->urgent);
+            resolve_batch(sh);
+        } else {
+            compile_queue_push(sh, sh->urgent);
+        }
+    }
+    pthread_cond_broadcast(&compile_cond);
+    pthread_mutex_unlock(&compile_lock);
+}
+
+// The shader for a program text: translated once (in the background), then
+// compiled in the background or loaded from the batch cache.
 struct mgl_shader *mgl_shader_for(const char *text, uint32_t len) {
     uint64_t h = text_hash((const uint8_t *)text, len);
     pthread_mutex_lock(&compile_lock);
     struct mgl_shader *sh = sh_table[h & (SH_BUCKETS - 1)];
     while (sh && (sh->hash != h || sh->len != len)) sh = sh->next;
-    pthread_mutex_unlock(&compile_lock);
-    if (sh) return sh;
+    if (sh) {
+        pthread_mutex_unlock(&compile_lock);
+        return sh;
+    }
     sh = calloc(1, sizeof *sh);
     sh->hash = h, sh->len = len;
-    char err[256];
-    sh->msl = arb2msl(text, (int)len, &sh->info, err, sizeof err);
-    if (sh->msl) sh->msl_hash = text_hash((const uint8_t *)sh->msl, strlen(sh->msl));
-    pthread_mutex_lock(&compile_lock);
-    static bool cache_ready;
-    if (!cache_ready) cache_ready = true, cache_init();
-    // another thread may have added it meanwhile
-    struct mgl_shader *o = sh_table[h & (SH_BUCKETS - 1)];
-    while (o && (o->hash != h || o->len != len)) o = o->next;
-    if (o) {
-        pthread_mutex_unlock(&compile_lock);
-        free(sh->msl);
-        free(sh);
-        return o;
-    }
     sh->serial = ++shader_serial;
+    sh->state = SH_TRANSLATING;
+    sh->next = sh_table[h & (SH_BUCKETS - 1)];
+    sh_table[h & (SH_BUCKETS - 1)] = sh;
+    pthread_mutex_unlock(&compile_lock);
     static const char *dump = (const char *)-1;
     if (dump == (const char *)-1) dump = getenv("DXH_METAL_DUMP"); // directory for program texts
     if (dump) {
@@ -452,23 +490,17 @@ struct mgl_shader *mgl_shader_for(const char *text, uint32_t len) {
         FILE *f = fopen(path, "w");
         if (f) fwrite(text, 1, len, f), fclose(f);
     }
-    sh->next = sh_table[h & (SH_BUCKETS - 1)];
-    sh_table[h & (SH_BUCKETS - 1)] = sh;
-    if (!sh->msl) {
-        LOGE("mgl: shader %u: %s", sh->serial, err);
-        sh->failed = true;
-        sh->state = SH_DONE;
-    } else {
-        sh->state = SH_QUEUED;
-        struct idx_ent *e = idx_find(sh->msl_hash);
-        if (e && !e->b->failed) {
-            sh->batch = e->b;
-            if (!e->b->state) e->b->state = SH_QUEUED, batch_queue_push(e->b, false);
-            resolve_batch(sh);
-        } else {
-            compile_queue_push(sh, false);
-        }
-    }
-    pthread_mutex_unlock(&compile_lock);
+    static dispatch_queue_t q;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        q = dispatch_queue_create("mgl translate", dispatch_queue_attr_make_with_qos_class(
+                                                       DISPATCH_QUEUE_CONCURRENT, QOS_CLASS_USER_INITIATED, 0));
+    });
+    char *copy = malloc(len + 1);
+    memcpy(copy, text, len);
+    copy[len] = 0;
+    dispatch_async(q, ^{
+        translate(sh, copy);
+    });
     return sh;
 }
