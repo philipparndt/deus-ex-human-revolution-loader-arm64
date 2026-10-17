@@ -501,7 +501,8 @@ void spikes_frame(void) {
     static int switches;
     if (first && switches++ < 8) LOGI("spikes: frames are presented by thread %d", t->index);
     uint64_t frame_ticks = now - last_frame;
-    bool slow = !first && last_frame && frame_ticks >= threshold_ticks;
+    // (the game presents from changing threads, so a thread switch does not exclude a frame)
+    bool slow = last_frame && frame_ticks >= threshold_ticks;
     if (slow) {
         if (now - second_start >= (uint64_t)(1000 / tick_ms)) {
             second_start = now;
