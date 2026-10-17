@@ -220,6 +220,9 @@ extern "C" fn helper_cond(ctx: *mut JitCtx, cc: u32) -> u32 {
 /// Execute one instruction with the interpreter. Returns 0 to continue the
 /// block, 1 if control left the block (ctx.eip set), 2 on a fault.
 pub static STATS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Time spent translating blocks and their number, all threads (dxcpu_translate_stats).
+pub static TRANSLATE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static TRANSLATE_BLOCKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static FALLBACK_COUNT: [std::sync::atomic::AtomicU64; 2048] = [const { std::sync::atomic::AtomicU64::new(0) }; 2048];
 pub static DISPATCH_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -548,6 +551,14 @@ impl Jit {
     }
 
     fn translate(&mut self, eip: u32) -> *const u8 {
+        let t0 = std::time::Instant::now();
+        let p = self.translate_inner(eip);
+        TRANSLATE_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        TRANSLATE_BLOCKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        p
+    }
+
+    fn translate_inner(&mut self, eip: u32) -> *const u8 {
         if self.buf.remaining() < 1 << 20 {
             // Out of code space: start over (all chains are dropped with the blocks).
             let (lo, hi, fp) = (self.stub_lo, self.stub_hi, self.fp_ok);

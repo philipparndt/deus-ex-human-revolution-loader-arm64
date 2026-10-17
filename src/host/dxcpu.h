@@ -12,6 +12,7 @@ enum { DXR_EAX, DXR_ECX, DXR_EDX, DXR_EBX, DXR_ESP, DXR_EBP, DXR_ESI, DXR_EDI, D
 void dxcpu_set_guest_base(uint8_t *base);
 dxcpu_engine *dxcpu_engine_new(uint32_t stub_lo, uint32_t stub_hi);
 void dxcpu_engine_flush(dxcpu_engine *e);
+void dxcpu_translate_stats(uint64_t *ns, uint64_t *blocks); // JIT translation time / blocks, cumulative
 dxcpu_state *dxcpu_state_new(void);
 uint32_t dxcpu_run(dxcpu_engine *e, dxcpu_state *s, uint32_t stop);
 uint32_t dxcpu_get_reg(const dxcpu_state *s, uint32_t idx);

@@ -105,6 +105,10 @@ static uint32_t fr_touched[SPK_IDS + 2], fr_ntouched;
 // The same for the game's main thread (WinMain): its host calls in the frame
 // (written by that thread, read and reset by the frame thread; diagnostics only).
 static struct spk_thread *_Atomic main_thread;
+#ifdef CPU_BACKEND_DXCPU
+#include "dxcpu.h"
+static uint64_t jit_ns, jit_blocks; // JIT translation in the current frame
+#endif
 static uint64_t mt_ticks[SPK_IDS + 2];
 static uint32_t mt_calls[SPK_IDS + 2];
 static uint8_t mt_seen[SPK_IDS + 2];
@@ -512,6 +516,12 @@ static void report(struct spk_thread *self, uint64_t now, uint64_t frame_ticks, 
         app(&a, " %s %llu/%.1f ms", ev_names[ev], (unsigned long long)c, ev_ticks[ev] * tick_ms);
         shown++;
     }
+#ifdef CPU_BACKEND_DXCPU
+    if (jit_blocks) {
+        app(&a, " jit %llu blocks/%.1f ms", (unsigned long long)jit_blocks, jit_ns / 1e6);
+        shown++;
+    }
+#endif
     uint64_t mqi = atomic_load_explicit(&mq_items, memory_order_relaxed);
     if (mqi) {
         app(&a, " mainq %llu/%.1f ms (max wait %.1f)", (unsigned long long)mqi, mq_ticks * tick_ms,
@@ -523,6 +533,13 @@ static void report(struct spk_thread *self, uint64_t now, uint64_t frame_ticks, 
 
 void spikes_frame(void) {
     static uint64_t last_frame, frames, second_start;
+#ifdef CPU_BACKEND_DXCPU
+    static uint64_t jit_ns0, jit_blocks0;
+    uint64_t jns, jbl;
+    dxcpu_translate_stats(&jns, &jbl);
+    jit_ns = jns - jit_ns0, jit_blocks = jbl - jit_blocks0; // in this frame, all threads
+    jit_ns0 = jns, jit_blocks0 = jbl;
+#endif
     static unsigned in_second, suppressed;
     struct spk_thread *t = self_rec();
     uint64_t now = spikes_now();

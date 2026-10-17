@@ -43,6 +43,16 @@ pub extern "C" fn dxcpu_engine_new(stub_lo: u32, stub_hi: u32) -> *mut Engine {
     Box::into_raw(Box::new(e))
 }
 
+/// Cumulative JIT translation time (ns) and translated blocks, all threads.
+#[unsafe(no_mangle)]
+pub extern "C" fn dxcpu_translate_stats(ns: *mut u64, blocks: *mut u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    unsafe {
+        *ns = crate::jit::TRANSLATE_NS.load(Relaxed);
+        *blocks = crate::jit::TRANSLATE_BLOCKS.load(Relaxed);
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn dxcpu_engine_flush(eng: *mut Engine) {
     match unsafe { &mut *eng } {
