@@ -1,4 +1,5 @@
 #include "thunk.h"
+#include "macho.h"
 #include "mainq.h"
 #include "cpu.h"
 #include <stdbool.h>
@@ -217,8 +218,43 @@ static void gl_inventory_note(uint32_t id, struct guest_regs *r) {
              gread32(r->esp + 28), gread32(r->esp + 32));
 }
 
+// DXH_TRACE_THUNK=<symbol>:<n>: guest call stacks (ebp chain) of the first n calls.
+static uint32_t trace_id = UINT32_MAX;
+static _Atomic int trace_left;
+static void trace_note(uint32_t id, struct guest_regs *r) {
+    if (id != trace_id || atomic_fetch_sub(&trace_left, 1) <= 0) return;
+    char line[1024], d[160];
+    gaddr_t a0 = gread32(r->esp + 4);
+    char str[200] = "";
+    if (a0 > 0x1000 && gmem_is_mapped(a0, 1)) { // the first argument as a string, when it looks like one
+        int k = 0;
+        while (k < (int)sizeof str - 1 && gmem_is_mapped(a0 + k, 1) && gread8(a0 + k) >= 0x20 && gread8(a0 + k) < 0x7f)
+            str[k] = (char)gread8(a0 + k), k++;
+        str[k] = 0;
+        if (k < 3 || gread8(a0 + k)) str[0] = 0;
+    }
+    int n = snprintf(line, sizeof line, "trace: %s(%#x%s%s%s, %#x) from", thunks[id].name, a0, str[0] ? " \"" : "", str,
+                     str[0] ? "\"" : "", gread32(r->esp + 8));
+    gaddr_t ret = gread32(r->esp), ebp = r->ebp;
+    for (int i = 0; i < 12 && ret && n < (int)sizeof line - 1; i++) {
+        n += snprintf(line + n, sizeof line - n, " %s", macho_describe_addr(ret, d, sizeof d));
+        if (!ebp || !gmem_is_mapped(ebp, 8)) break;
+        ret = gread32(ebp + 4), ebp = gread32(ebp);
+    }
+    LOGI("%s", line);
+}
+
 static void thunk_stats_init(void) {
     gl_inventory = getenv("DXH_GL_INVENTORY") && atoi(getenv("DXH_GL_INVENTORY")) > 0;
+    const char *tr = getenv("DXH_TRACE_THUNK");
+    if (tr && strchr(tr, ':')) {
+        char nm[128];
+        snprintf(nm, sizeof nm, "%.*s", (int)(strchr(tr, ':') - tr), tr);
+        for (uint32_t i = 0; i < nthunks; i++)
+            if (!strcmp(thunks[i].name, nm)) trace_id = i;
+        atomic_store(&trace_left, atoi(strchr(tr, ':') + 1));
+        if (trace_id == UINT32_MAX) LOGE("DXH_TRACE_THUNK: no thunk %s", nm);
+    }
     const char *e = getenv("DXH_THUNK_STATS");
     int secs = e ? atoi(e) : 0;
     const char *slow = getenv("DXH_SLOW_MS");
@@ -228,7 +264,7 @@ static void thunk_stats_init(void) {
         thunk_stats = secs;
         pthread_create(&t, NULL, thunk_stats_thread, NULL);
     } else {
-        thunk_stats = slow_ns || gl_inventory ? 1u << 30 : 0; // timing path only, no periodic report
+        thunk_stats = slow_ns || gl_inventory || trace_id != UINT32_MAX ? 1u << 30 : 0; // timing path only
     }
 }
 
@@ -250,6 +286,7 @@ void host_dispatch(struct guest_regs *r) {
             LOGT("-> %s(%#x, %#x, %#x, %#x) ret=%#x", thunks[id].name, gread32(r->esp + 4), gread32(r->esp + 8),
                  gread32(r->esp + 12), gread32(r->esp + 16), gread32(r->esp));
             if (gl_inventory) gl_inventory_note(id, r);
+            if (id == trace_id) trace_note(id, r);
             if (spikes_on) spikes_thunk_enter(id, r);
             thunks[id].fn(r);
             if (spikes_on) spikes_thunk_exit();
