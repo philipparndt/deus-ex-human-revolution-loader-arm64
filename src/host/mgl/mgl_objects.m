@@ -3,6 +3,7 @@
 #include "mgl.h"
 
 #include "gmem.h"
+#include "macho.h"
 
 #include <OpenGL/gl.h>
 #include <OpenGL/glext.h>
@@ -915,6 +916,20 @@ MGL_THUNK(glProgramStringARB) {
     if (!p) return;
     p->target = target;
     p->sh = mgl_shader_for(ARGS(3), ARG(2));
+    static int trace = -1; // DXH_METAL_TRACE_PROGS=N: guest call stacks of the first N calls
+    if (trace < 0) trace = getenv("DXH_METAL_TRACE_PROGS") ? atoi(getenv("DXH_METAL_TRACE_PROGS")) : 0;
+    if (trace > 0) {
+        trace--;
+        char line[1024], d[160];
+        int n = snprintf(line, sizeof line, "mgl: glProgramStringARB(%#x, len %u) from", target, ARG(2));
+        gaddr_t ret = gread32(r->esp), ebp = r->ebp;
+        for (int i = 0; i < 10 && ret && n < (int)sizeof line - 1; i++) {
+            n += snprintf(line + n, sizeof line - n, " %s", macho_describe_addr(ret, d, sizeof d));
+            if (!ebp || !gmem_is_mapped(ebp, 8)) break;
+            ret = gread32(ebp + 4), ebp = gread32(ebp);
+        }
+        LOGI("%s", line);
+    }
 }
 
 static void set_param(float (*arr)[4], uint32_t index, uint32_t count, gaddr_t src, int max) {
