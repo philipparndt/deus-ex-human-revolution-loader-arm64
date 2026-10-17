@@ -13,6 +13,8 @@ void dxcpu_set_guest_base(uint8_t *base);
 dxcpu_engine *dxcpu_engine_new(uint32_t stub_lo, uint32_t stub_hi);
 void dxcpu_engine_flush(dxcpu_engine *e);
 void dxcpu_translate_stats(uint64_t *ns, uint64_t *blocks); // JIT translation time / blocks, cumulative
+void dxcpu_block_map_on(void);             // record host -> guest block addresses from now on
+uint32_t dxcpu_host_to_guest(uintptr_t pc); // guest eip of the block at host pc, 0 if none
 dxcpu_state *dxcpu_state_new(void);
 uint32_t dxcpu_run(dxcpu_engine *e, dxcpu_state *s, uint32_t stop);
 uint32_t dxcpu_get_reg(const dxcpu_state *s, uint32_t idx);

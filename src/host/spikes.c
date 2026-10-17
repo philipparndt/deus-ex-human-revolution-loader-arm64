@@ -24,7 +24,9 @@
 #include "log.h"
 #include "thunk.h"
 
+#include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <unistd.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdarg.h>
@@ -361,6 +363,42 @@ void spikes_mainq_end(uint64_t begin) {
 
 static void mainq_marker(struct guest_regs *r) { fatal("guest called the main-queue accounting marker (%#x)", r->esp); }
 
+// --- profile of the game's main thread (DXH_PROFILE=<ms>, with DXH_SPIKES) -----------------------
+// A sampler thread reads WinMain's program counter about every millisecond into
+// a ring. For a frame slower than DXH_PROFILE ms the samples of that frame are
+// mapped to guest blocks (JIT block map) or to the host call the thread was in
+// and logged as "profile:" lines (guest addresses are block starts).
+#ifdef CPU_BACKEND_DXCPU
+#define PROF_RING 16384
+static struct prof_sample {
+    uint64_t t, pc;
+    uint32_t id;
+} prof_ring[PROF_RING];
+static _Atomic uint32_t prof_head;
+static uint64_t prof_ticks; // 0 = off
+
+static void *prof_thread(void *arg) {
+    pthread_setname_np("dxh profiler");
+    for (;;) {
+        usleep(1000);
+        struct spk_thread *m = atomic_load_explicit(&main_thread, memory_order_relaxed);
+        if (!m || atomic_load_explicit(&m->dead, memory_order_relaxed)) continue;
+        mach_port_t port = pthread_mach_thread_np(m->self);
+        if (thread_suspend(port) != KERN_SUCCESS) continue;
+        arm_thread_state64_t st;
+        mach_msg_type_number_t cnt = ARM_THREAD_STATE64_COUNT;
+        kern_return_t kr = thread_get_state(port, ARM_THREAD_STATE64, (thread_state_t)&st, &cnt);
+        uint32_t id = atomic_load_explicit(&m->cur_id, memory_order_relaxed);
+        thread_resume(port);
+        if (kr != KERN_SUCCESS) continue;
+        uint32_t h = atomic_fetch_add_explicit(&prof_head, 1, memory_order_relaxed) % PROF_RING;
+        prof_ring[h] = (struct prof_sample){spikes_now(), (uint64_t)arm_thread_state64_get_pc(st), id};
+    }
+    return arg;
+}
+
+#endif
+
 void spikes_init(void) {
     const char *e = getenv("DXH_SPIKES");
     if (!e || atof(e) <= 0) return;
@@ -372,6 +410,17 @@ void spikes_init(void) {
     mainq_id = thunk_register_marker("_(main queue work)", mainq_marker);
     spikes_on = true;
     LOGI("spikes: logging frames slower than %.1f ms", atof(e));
+#ifdef CPU_BACKEND_DXCPU
+    const char *pe = getenv("DXH_PROFILE");
+    if (pe && atof(pe) > 0) {
+        prof_ticks = (uint64_t)(atof(pe) / tick_ms);
+        dxcpu_block_map_on();
+        pthread_t th;
+        pthread_create(&th, NULL, prof_thread, NULL);
+        pthread_detach(th);
+        LOGI("spikes: profiling the main thread in frames slower than %.1f ms", atof(pe));
+    }
+#endif
 }
 
 // --- frame end ------------------------------------------------------------------------------------
@@ -531,6 +580,55 @@ static void report(struct spk_thread *self, uint64_t now, uint64_t frame_ticks, 
     if (shown) LOGI("%s", a.buf);
 }
 
+#ifdef CPU_BACKEND_DXCPU
+static int cmp_count(const void *a, const void *b) {
+    const uint64_t *x = a, *y = b;
+    return (y[1] > x[1]) - (y[1] < x[1]);
+}
+
+static void prof_report(uint64_t from, uint64_t to) {
+    static uint64_t g[4096][2], h[SPK_IDS + 2];
+    int ng = 0;
+    unsigned total = 0, nguest = 0, nhost = 0;
+    memset(h, 0, sizeof h);
+    uint32_t head = atomic_load_explicit(&prof_head, memory_order_relaxed);
+    for (uint32_t k = 0; k < PROF_RING && k < head; k++) {
+        struct prof_sample *p = &prof_ring[(head - 1 - k) % PROF_RING];
+        if (p->t < from) break;
+        if (p->t > to) continue;
+        total++;
+        uint32_t eip = dxcpu_host_to_guest((uintptr_t)p->pc); // guest code may run nested in a host call
+        if (eip) {
+            nguest++;
+            int i = 0;
+            while (i < ng && g[i][0] != eip) i++;
+            if (i == ng && ng < 4096) g[ng][0] = eip, g[ng][1] = 0, ng++;
+            if (i < 4096) g[i][1]++;
+        } else if (p->id < SPK_IDS && p->id != SPK_OUT) {
+            h[p->id]++, nhost++;
+        }
+    }
+    if (!total) return;
+    qsort(g, (size_t)ng, sizeof g[0], cmp_count);
+    struct appender a = {.n = 0};
+    app(&a, "profile: WinMain %u samples (%u guest code, %u host calls, %u JIT runtime); guest blocks:", total, nguest, nhost,
+        total - nguest - nhost);
+    for (int i = 0; i < ng && i < 24; i++) app(&a, " %#llx:%llu", (unsigned long long)g[i][0], (unsigned long long)g[i][1]);
+    LOGI("%s", a.buf);
+    a.n = 0;
+    app(&a, "profile:   host:");
+    for (int shown = 0; shown < 12; shown++) {
+        uint32_t best = 0;
+        for (uint32_t id = 1; id < SPK_IDS; id++)
+            if (h[id] > h[best]) best = id;
+        if (!h[best]) break;
+        app(&a, " %s:%llu", short_name(best), (unsigned long long)h[best]);
+        h[best] = 0;
+    }
+    LOGI("%s", a.buf);
+}
+#endif
+
 void spikes_frame(void) {
     static uint64_t last_frame, frames, second_start;
 #ifdef CPU_BACKEND_DXCPU
@@ -604,6 +702,9 @@ void spikes_frame(void) {
         qsort(rows, (size_t)nrows, sizeof *rows, cmp_rows);
         report(t, now, frame_ticks, frames, rows, nrows, suppressed);
         suppressed = 0;
+#ifdef CPU_BACKEND_DXCPU
+        if (prof_ticks && frame_ticks >= prof_ticks) prof_report(last_frame, now);
+#endif
     }
 
     // Next frame.

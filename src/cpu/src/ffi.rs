@@ -53,6 +53,18 @@ pub extern "C" fn dxcpu_translate_stats(ns: *mut u64, blocks: *mut u64) {
     }
 }
 
+/// Start recording host -> guest block addresses (for dxcpu_host_to_guest).
+#[unsafe(no_mangle)]
+pub extern "C" fn dxcpu_block_map_on() {
+    crate::jit::BLOCK_MAP_ON.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Guest eip of the translated block containing host address pc, 0 if none.
+#[unsafe(no_mangle)]
+pub extern "C" fn dxcpu_host_to_guest(pc: usize) -> u32 {
+    crate::jit::host_to_guest(pc)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn dxcpu_engine_flush(eng: *mut Engine) {
     match unsafe { &mut *eng } {

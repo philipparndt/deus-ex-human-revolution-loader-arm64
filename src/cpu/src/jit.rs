@@ -250,8 +250,28 @@ pub fn verify_on() -> bool {
 /// DXCPU_PERFMAP=<file>: append "host_start size g_<eip>" per translated block
 /// (the perf map format), so host profiles of JIT code can be mapped back to
 /// guest addresses.
+// Host code address -> guest block, for in-process profiling (dxcpu_block_map_on,
+// dxcpu_host_to_guest). Off unless the host asks for it.
+pub static BLOCK_MAP_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static BLOCK_MAP: std::sync::Mutex<std::collections::BTreeMap<usize, (u32, u32)>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Guest eip of the block containing host address pc, or 0.
+pub fn host_to_guest(pc: usize) -> u32 {
+    let m = BLOCK_MAP.lock().unwrap();
+    match m.range(..=pc).next_back() {
+        Some((&start, &(size, eip))) if pc < start + size as usize => eip,
+        _ => 0,
+    }
+}
+
 fn perfmap_add(host: usize, size: usize, eip: u32) {
     use std::io::Write;
+    if BLOCK_MAP_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        if let Ok(mut m) = BLOCK_MAP.lock() {
+            m.insert(host, (size as u32, eip));
+        }
+    }
     static F: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> = std::sync::OnceLock::new();
     let f = F.get_or_init(|| {
         let path = std::env::var_os("DXCPU_PERFMAP")?;
