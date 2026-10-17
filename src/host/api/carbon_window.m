@@ -7,6 +7,7 @@
 #import "carbon_internal.h"
 
 #import <objc/runtime.h>
+#include <stdatomic.h>
 
 void cb_quit_app_loop(void);
 void cb_run_modal(volatile bool *flag);
@@ -285,7 +286,19 @@ void cb_window_dispose(CBWindow *w) {
 // options dialog after Play; kept alive, it reappeared whenever Feral re-showed
 // all windows on reactivation. Returns false for other objects (plain CF).
 bool cb_cf_retain_release(const void *obj, int delta) {
-    if (!obj || ![(id)obj isKindOfClass:[CBWindow class]]) return false;
+    if (!obj) return false;
+    // Every guest CFRetain/CFRelease comes here (mostly strings): classes known
+    // not to be windows skip the isKindOfClass message (racy cache, benign).
+    static Class _Atomic not_window[4];
+    Class cls = object_getClass((id)obj);
+    for (int i = 0; i < 4; i++)
+        if (atomic_load_explicit(&not_window[i], memory_order_relaxed) == cls) return false;
+    if (![(id)obj isKindOfClass:[CBWindow class]]) {
+        static _Atomic unsigned next;
+        atomic_store_explicit(&not_window[atomic_fetch_add_explicit(&next, 1, memory_order_relaxed) & 3], cls,
+                              memory_order_relaxed);
+        return false;
+    }
     CBWindow *w = (CBWindow *)obj;
     int n = __atomic_add_fetch(&w->cf_refs, delta, __ATOMIC_ACQ_REL);
     if (n <= 0 && !w->disposed) {

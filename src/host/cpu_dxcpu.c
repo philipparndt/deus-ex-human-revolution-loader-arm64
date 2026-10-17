@@ -25,6 +25,7 @@ struct dthread {
     dxcpu_engine *eng[MAX_DEPTH];
     dxcpu_state *st[MAX_DEPTH];
     int depth;
+    int run_depth; // engine depth of the innermost run_until (stub_handler)
     bool in_thunk;
     uint32_t esp_hint;
     gaddr_t stack_lo, stack_hi;
@@ -122,6 +123,7 @@ static void ensure_depth(int depth) {
     if (depth >= MAX_DEPTH) fatal("dxcpu: host/guest call nesting too deep");
     if (!t->eng[depth]) {
         t->eng[depth] = dxcpu_engine_new(STUB_BASE, RET_BASE + MAX_DEPTH * STUB_SIZE);
+        dxcpu_engine_set_user(t->eng[depth], (uintptr_t)t);
         t->st[depth] = dxcpu_state_new();
     }
 }
@@ -136,10 +138,13 @@ static void *stats_thread(void *arg) {
     return NULL;
 }
 
+static uint32_t stub_handler(dxcpu_state *s, uint32_t eip, uintptr_t user);
+
 void cpu_init(void) {
     const char *wd = getenv("DXH_WATCHDOG");
     if (wd && atoi(wd) > 0) {
         watchdog_secs = atoi(wd);
+        thunk_heartbeat_on = true;
         pthread_t w;
         pthread_create(&w, NULL, watchdog_thread, NULL);
         pthread_detach(w);
@@ -156,6 +161,12 @@ void cpu_init(void) {
     if (!gmem_map_fixed(STUB_BASE, MAX_STUBS * STUB_SIZE + MAX_DEPTH * STUB_SIZE, GPROT_RW))
         fatal("dxcpu: cannot reserve stub range");
     memset(g2h(STUB_BASE), 0xF4, MAX_STUBS * STUB_SIZE + MAX_DEPTH * STUB_SIZE);
+    // direct register access (dxcpu_regs) must match the state layout
+    dxcpu_state *probe = dxcpu_state_new();
+    for (uint32_t i = 0; i <= DXR_EFLAGS; i++) dxcpu_set_reg(probe, i, 0x1000 + i);
+    for (uint32_t i = 0; i <= DXR_EFLAGS; i++)
+        if (dxcpu_regs(probe)[i] != 0x1000 + i) fatal("dxcpu: state layout differs from dxcpu_regs");
+    if (!getenv("DXCPU_NO_STUB_HANDLER")) dxcpu_set_stub_handler(stub_handler);
     LOGI("dxcpu: backend ready, stubs at %#x", STUB_BASE);
 }
 
@@ -194,51 +205,71 @@ static _Noreturn void guest_fault(dxcpu_state *s, uint32_t why) {
           dxcpu_get_reg(s, 7));
 }
 
+// One host call: the guest is at a thunk stub (registers in s). Performs the
+// call and leaves the registers as the guest's return would.
+static inline void dispatch_stub(struct dthread *t, int depth, dxcpu_state *s, uint32_t eip) {
+    uint32_t *g = dxcpu_regs(s);
+    struct guest_regs r;
+    memset(&r, 0, sizeof r);
+    r.thunk_id = (eip - STUB_BASE) / STUB_SIZE;
+    r.eax = g[DXR_EAX];
+    r.ecx = g[DXR_ECX];
+    r.edx = g[DXR_EDX];
+    r.ebx = g[DXR_EBX];
+    r.esp = g[DXR_ESP];
+    r.ebp = g[DXR_EBP];
+    r.esi = g[DXR_ESI];
+    r.edi = g[DXR_EDI];
+    bool prev_in = t->in_thunk;
+    uint32_t prev_hint = t->esp_hint;
+    int prev_depth = t->depth;
+    t->in_thunk = true;
+    t->esp_hint = r.esp;
+    t->depth = depth;
+    struct guest_regs *prev_call = t->call;
+    t->call = &r;
+    host_dispatch(&r);
+    t->call = prev_call;
+    t->in_thunk = prev_in;
+    t->esp_hint = prev_hint;
+    t->depth = prev_depth;
+    g[DXR_EAX] = (uint32_t)r.ret;
+    g[DXR_EDX] = (uint32_t)(r.ret >> 32);
+    g[DXR_EBX] = r.ebx;
+    g[DXR_EBP] = r.ebp;
+    g[DXR_ESI] = r.esi;
+    g[DXR_EDI] = r.edi;
+    if (r.fp_ret) dxcpu_x87_push(s, r.fret);
+    g[DXR_EIP] = gread32(r.esp);
+    g[DXR_ESP] = r.esp + 4 + r.pop;
+}
+
+// dxcpu_run's in-engine handler (see dxcpu_set_stub_handler); return markers go
+// back to run_until.
+static uint32_t stub_handler(dxcpu_state *s, uint32_t eip, uintptr_t user) {
+    struct dthread *t = (struct dthread *)user; // the engine's thread (no TLS lookup per call)
+    if (eip >= RET_BASE || !t || t->st[t->run_depth] != s) return 0;
+    dispatch_stub(t, t->run_depth, s, eip);
+    return 1;
+}
+
 // Run until `stop`, dispatching thunk calls on the way.
 static void run_until(int depth, uint32_t stop) {
     struct dthread *t = cur();
     dxcpu_engine *e = t->eng[depth];
     dxcpu_state *s = t->st[depth];
+    int prev_run = t->run_depth;
+    t->run_depth = depth;
     for (;;) {
         uint32_t why = dxcpu_run(e, s, stop);
-        if (why == DXCPU_STOP) return;
+        if (why == DXCPU_STOP) break;
         if (why != DXCPU_STUB) guest_fault(s, why);
-        uint32_t eip = dxcpu_get_reg(s, DXR_EIP);
+        uint32_t eip = dxcpu_regs(s)[DXR_EIP];
         if (eip >= RET_BASE) fatal("dxcpu: return marker %#x reached at the wrong depth", eip);
-        struct guest_regs r;
-        memset(&r, 0, sizeof r);
-        r.thunk_id = (eip - STUB_BASE) / STUB_SIZE;
-        r.eax = dxcpu_get_reg(s, DXR_EAX);
-        r.ecx = dxcpu_get_reg(s, DXR_ECX);
-        r.edx = dxcpu_get_reg(s, DXR_EDX);
-        r.ebx = dxcpu_get_reg(s, DXR_EBX);
-        r.esp = dxcpu_get_reg(s, DXR_ESP);
-        r.ebp = dxcpu_get_reg(s, DXR_EBP);
-        r.esi = dxcpu_get_reg(s, DXR_ESI);
-        r.edi = dxcpu_get_reg(s, DXR_EDI);
-        bool prev_in = t->in_thunk;
-        uint32_t prev_hint = t->esp_hint;
-        int prev_depth = t->depth;
-        t->in_thunk = true;
-        t->esp_hint = r.esp;
-        t->depth = depth;
-        struct guest_regs *prev_call = t->call;
-        t->call = &r;
-        host_dispatch(&r);
-        t->call = prev_call;
-        t->in_thunk = prev_in;
-        t->esp_hint = prev_hint;
-        t->depth = prev_depth;
-        dxcpu_set_reg(s, DXR_EAX, (uint32_t)r.ret);
-        dxcpu_set_reg(s, DXR_EDX, (uint32_t)(r.ret >> 32));
-        dxcpu_set_reg(s, DXR_EBX, r.ebx);
-        dxcpu_set_reg(s, DXR_EBP, r.ebp);
-        dxcpu_set_reg(s, DXR_ESI, r.esi);
-        dxcpu_set_reg(s, DXR_EDI, r.edi);
-        if (r.fp_ret) dxcpu_x87_push(s, r.fret);
-        dxcpu_set_reg(s, DXR_EIP, gread32(r.esp));
-        dxcpu_set_reg(s, DXR_ESP, r.esp + 4 + r.pop);
+        dispatch_stub(t, depth, s, eip);
+        t->run_depth = depth; // a nested run_until restored its own value
     }
+    t->run_depth = prev_run;
 }
 
 void cpu_call_ex(gaddr_t fn, int nargs, const uint32_t *args, bool fp_ret, struct cpu_call_result *out) {

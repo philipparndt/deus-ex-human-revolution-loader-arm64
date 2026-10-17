@@ -38,6 +38,7 @@ struct hostsym_def {
     MGL_SECTION static const struct hostsym_def mglsym_##sym = {"_" #sym, mgl_impl_##sym, 0, 0}; \
     static void mgl_impl_##sym(__attribute__((unused)) struct guest_regs *r)
 extern bool mgl_enabled; // DXH_METAL=1
+extern bool thunk_heartbeat_on; // host calls on the main thread call cpu_main_heartbeat
 
 #define GDATA_AS(id, symname, size, init)                                                      \
     HOSTSYM_SECTION static const struct hostsym_def hostsym_data_##id = {symname, NULL, size, init}

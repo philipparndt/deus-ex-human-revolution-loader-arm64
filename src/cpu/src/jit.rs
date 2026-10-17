@@ -219,6 +219,13 @@ extern "C" fn helper_cond(ctx: *mut JitCtx, cc: u32) -> u32 {
 
 /// Execute one instruction with the interpreter. Returns 0 to continue the
 /// block, 1 if control left the block (ctx.eip set), 2 on a fault.
+/// Host handler for calls into the stub range (dxcpu_set_stub_handler): called
+/// with the state synced (gpr, eip = stub address) and the engine's user value; returns nonzero after
+/// performing the call (state updated, eip = return address), 0 to make
+/// run() return Exit::Stub instead.
+pub type StubHandler = extern "C" fn(*mut CpuState, u32, usize) -> u32;
+pub static STUB_HANDLER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 pub static STATS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Time spent translating blocks and their number, all threads (dxcpu_translate_stats).
 pub static TRANSLATE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -3812,6 +3819,8 @@ pub struct JitEngine {
     pub interp: Box<Engine>,
     /// CODE_GEN this engine's translations belong to.
     code_gen: u32,
+    /// Host value passed to the stub handler (dxcpu_engine_set_user).
+    pub user: usize,
 }
 
 /// MXCSR control bits (exception flags ignored) for which native SSE float code is exact.
@@ -3938,6 +3947,7 @@ impl JitEngine {
             jit_nd: None,
             interp: Box::new(Engine::new(stub_lo, stub_hi)),
             code_gen: CODE_GEN.load(std::sync::atomic::Ordering::Acquire),
+            user: 0,
         }
     }
 
@@ -3951,6 +3961,26 @@ impl JitEngine {
                 break Exit::Stop;
             }
             if ctx.eip >= self.jit.stub_lo && ctx.eip < self.jit.stub_hi {
+                // Host calls are handled right here when the host registered a
+                // handler: no exit from and re-entry into the engine per call.
+                // The lazy flags are kept as they are (the Exit::Stub path drops
+                // them; no thunk reads or defines the arithmetic flags).
+                let h = STUB_HANDLER.load(std::sync::atomic::Ordering::Relaxed);
+                if h != 0 {
+                    let f: StubHandler = unsafe { std::mem::transmute(h) };
+                    unsafe {
+                        (*ctx.state).gpr = ctx.gpr;
+                        (*ctx.state).eip = ctx.eip;
+                        (*ctx.state).eflags = ctx.eflags;
+                    }
+                    if f(ctx.state, ctx.eip, self.user) != 0 {
+                        unsafe {
+                            ctx.gpr = (*ctx.state).gpr;
+                            ctx.eip = (*ctx.state).eip;
+                        }
+                        continue;
+                    }
+                }
                 break Exit::Stub;
             }
             if STATS_ON.load(std::sync::atomic::Ordering::Relaxed) {

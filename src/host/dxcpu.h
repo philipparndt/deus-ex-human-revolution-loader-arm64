@@ -19,6 +19,15 @@ dxcpu_state *dxcpu_state_new(void);
 uint32_t dxcpu_run(dxcpu_engine *e, dxcpu_state *s, uint32_t stop);
 uint32_t dxcpu_get_reg(const dxcpu_state *s, uint32_t idx);
 void dxcpu_set_reg(dxcpu_state *s, uint32_t idx, uint32_t v);
+// The state starts with gpr[8], eip, eflags (CpuState is repr(C)); hot paths
+// read and write them directly (checked against dxcpu_get_reg at startup).
+static inline uint32_t *dxcpu_regs(dxcpu_state *s) { return (uint32_t *)s; }
+// Handler for host calls inside dxcpu_run (no exit per call): called with the
+// state synced, eip = the stub address and the engine's user value; returns
+// nonzero after performing the call (registers updated, eip = return address),
+// 0 to make dxcpu_run return DXCPU_STUB. NULL removes it.
+void dxcpu_set_stub_handler(uint32_t (*fn)(dxcpu_state *s, uint32_t eip, uintptr_t user));
+void dxcpu_engine_set_user(dxcpu_engine *e, uintptr_t user);
 void dxcpu_x87_push(dxcpu_state *s, double v);
 double dxcpu_x87_pop(dxcpu_state *s);
 uint64_t dxcpu_icount(const dxcpu_state *s);

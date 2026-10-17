@@ -43,6 +43,20 @@ pub extern "C" fn dxcpu_engine_new(stub_lo: u32, stub_hi: u32) -> *mut Engine {
     Box::into_raw(Box::new(e))
 }
 
+/// Value passed to the stub handler for calls from this engine.
+#[unsafe(no_mangle)]
+pub extern "C" fn dxcpu_engine_set_user(eng: *mut Engine, user: usize) {
+    if let Engine::Jit(j) = unsafe { &mut *eng } {
+        j.user = user;
+    }
+}
+
+/// Register a handler for host calls (see jit::StubHandler); NULL removes it.
+#[unsafe(no_mangle)]
+pub extern "C" fn dxcpu_set_stub_handler(f: Option<crate::jit::StubHandler>) {
+    crate::jit::STUB_HANDLER.store(f.map_or(0, |f| f as usize), std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Cumulative JIT translation time (ns) and translated blocks, all threads.
 #[unsafe(no_mangle)]
 pub extern "C" fn dxcpu_translate_stats(ns: *mut u64, blocks: *mut u64) {
@@ -68,7 +82,11 @@ pub extern "C" fn dxcpu_host_to_guest(pc: usize) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn dxcpu_engine_flush(eng: *mut Engine) {
     match unsafe { &mut *eng } {
-        Engine::Jit(j) => *j = JitEngine::new(j.jit.stub_lo, j.jit.stub_hi),
+        Engine::Jit(j) => {
+            let user = j.user;
+            *j = JitEngine::new(j.jit.stub_lo, j.jit.stub_hi);
+            j.user = user;
+        }
         Engine::Interp(i) => i.flush(),
     }
 }

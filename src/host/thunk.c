@@ -48,6 +48,7 @@ static gaddr_t add_thunk(const char *name, thunk_fn fn) {
 }
 
 bool mgl_enabled;
+static pthread_key_t main_key; // main_thread_work
 
 // DXH_METAL: GL entry points without a Metal implementation log their first
 // call and run the original (OpenGL) thunk.
@@ -65,6 +66,7 @@ static void mgl_unimplemented(struct guest_regs *r) {
 thunk_fn thunk_original(uint32_t id) { return id < nthunks ? thunks[id].orig : NULL; }
 
 void thunks_init(void) {
+    pthread_key_create(&main_key, NULL); // before any host call (main_thread_work)
     strmap_init(&symbols);
     unsigned long size = 0, msize = 0;
     const struct hostsym_def *defs =
@@ -268,6 +270,22 @@ static void thunk_stats_init(void) {
     }
 }
 
+// Main-thread work on host calls: the watchdog heartbeat and synchronous main
+// queue items. Whether this is the main thread is only looked up when there is
+// such work (a thread-specific read on every call is measurable).
+bool thunk_heartbeat_on; // set by the CPU backend when its watchdog runs
+static inline void main_thread_work(void) {
+    if (__builtin_expect(!thunk_heartbeat_on && !atomic_load_explicit(&mainq_pending, memory_order_relaxed), 1)) return;
+    uintptr_t v = (uintptr_t)pthread_getspecific(main_key); // 0 unset, 1 no, 2 yes
+    if (!v) {
+        v = pthread_main_np() ? 2 : 1;
+        pthread_setspecific(main_key, (void *)v);
+    }
+    if (v != 2) return;
+    cpu_main_heartbeat();
+    if (atomic_load_explicit(&mainq_pending, memory_order_relaxed)) mainq_drain_waiting();
+}
+
 void host_dispatch(struct guest_regs *r) {
     uint32_t id = r->thunk_id;
     if (thunk_stats) {
@@ -276,10 +294,7 @@ void host_dispatch(struct guest_regs *r) {
             pthread_once(&once, thunk_stats_init);
         }
         if (id < MAX_THUNKS) {
-            if (pthread_main_np()) {
-                cpu_main_heartbeat();
-                if (atomic_load_explicit(&mainq_pending, memory_order_relaxed)) mainq_drain_waiting();
-            }
+            main_thread_work();
             atomic_fetch_add_explicit(&thunk_calls[id], 1, memory_order_relaxed);
             uint64_t t0 = mach_absolute_time();
             uint64_t n0 = slow_ns ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
@@ -303,10 +318,7 @@ void host_dispatch(struct guest_regs *r) {
             return;
         }
     }
-    if (pthread_main_np()) {
-        cpu_main_heartbeat();
-        if (atomic_load_explicit(&mainq_pending, memory_order_relaxed)) mainq_drain_waiting();
-    }
+    main_thread_work();
     if (id >= nthunks) fatal("bad thunk id %u", id);
     LOGT("-> %s(%#x, %#x, %#x, %#x) ret=%#x", thunks[id].name, gread32(r->esp + 4), gread32(r->esp + 8),
          gread32(r->esp + 12), gread32(r->esp + 16), gread32(r->esp));
