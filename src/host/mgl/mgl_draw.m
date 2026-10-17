@@ -129,6 +129,111 @@ static id<MTLRenderCommandEncoder> pass_for_draw(struct mgl_ctx *c) {
 }
 
 // --- clears ----------------------------------------------------------------------------------
+// glClear limited by the scissor box or write masks (e.g. one tile of the
+// shadow map atlas): a quad in the open pass instead of a load action.
+static NSString *const clear_src =
+    @"#include <metal_stdlib>\nusing namespace metal;\n"
+     "struct CV { float4 pos [[position]]; };\n"
+     "struct CO { float4 c0 [[color(0)]]; float4 c1 [[color(1)]]; float4 c2 [[color(2)]]; float4 c3 [[color(3)]];\n"
+     "            float4 c4 [[color(4)]]; float4 c5 [[color(5)]]; float4 c6 [[color(6)]]; float4 c7 [[color(7)]]; };\n"
+     "vertex CV clear_vs(uint vid [[vertex_id]], constant float4 &v [[buffer(0)]]) {\n"
+     "  float2 p = float2(float(vid & 1), float(vid >> 1)) * 2.0 - 1.0; CV o; o.pos = float4(p, v.w, 1.0); return o; }\n"
+     "fragment CO clear_fs(CV in [[stage_in]], constant float4 &v [[buffer(0)]]) {\n"
+     "  CO o; o.c0 = o.c1 = o.c2 = o.c3 = o.c4 = o.c5 = o.c6 = o.c7 = v; return o; }\n";
+
+static void clear_quad(struct mgl_ctx *c, GLbitfield mask, const struct mgl_target *t) {
+    static id<MTLLibrary> lib;
+    static NSMutableDictionary<NSData *, id<MTLRenderPipelineState>> *pipes_;
+    static NSMutableDictionary<NSData *, id<MTLDepthStencilState>> *dss;
+    @autoreleasepool {
+        if (!lib) {
+            NSError *e = nil;
+            lib = [mgl_dev newLibraryWithSource:clear_src options:nil error:&e];
+            if (!lib) {
+                LOGE("mgl: clear shader: %s", e.localizedDescription.UTF8String);
+                return;
+            }
+            pipes_ = [NSMutableDictionary new];
+            dss = [NSMutableDictionary new];
+        }
+        id<MTLRenderCommandEncoder> enc = pass_for_draw(c);
+        if (!enc) return;
+        struct {
+            uint16_t pf[MGL_COLOR_ATTS], dpf, spf;
+            uint8_t mask[MGL_COLOR_ATTS], samples;
+        } pk = {0};
+        for (int i = 0; i < MGL_COLOR_ATTS; i++) {
+            pk.pf[i] = t->color[i] ? (uint16_t)t->color[i].pixelFormat : 0;
+            pk.mask[i] = mask & GL_COLOR_BUFFER_BIT ? c->color_mask[i] : 0;
+        }
+        pk.dpf = t->depth ? (uint16_t)t->depth.pixelFormat : 0;
+        pk.spf = t->stencil ? (uint16_t)t->stencil.pixelFormat : 0;
+        pk.samples = (uint8_t)t->samples;
+        NSData *key = [NSData dataWithBytes:&pk length:sizeof pk];
+        id<MTLRenderPipelineState> ps = pipes_[key];
+        if (!ps) {
+            MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+            pd.vertexFunction = [lib newFunctionWithName:@"clear_vs"];
+            pd.fragmentFunction = [lib newFunctionWithName:@"clear_fs"];
+            for (int i = 0; i < MGL_COLOR_ATTS; i++) {
+                pd.colorAttachments[i].pixelFormat = (MTLPixelFormat)pk.pf[i];
+                pd.colorAttachments[i].writeMask = pk.mask[i];
+            }
+            pd.depthAttachmentPixelFormat = (MTLPixelFormat)pk.dpf;
+            pd.stencilAttachmentPixelFormat = (MTLPixelFormat)pk.spf;
+            pd.rasterSampleCount = pk.samples;
+            NSError *e = nil;
+            ps = [mgl_dev newRenderPipelineStateWithDescriptor:pd error:&e];
+            if (!ps) {
+                LOGE("mgl: clear pipeline: %s", e.localizedDescription.UTF8String);
+                return;
+            }
+            pipes_[key] = ps;
+        }
+        struct {
+            uint8_t depth, stencil, swmask;
+        } dk = {(mask & GL_DEPTH_BUFFER_BIT) && c->depth_mask && t->depth, (mask & GL_STENCIL_BUFFER_BIT) && t->stencil,
+                (uint8_t)c->stencil_wmask[0]};
+        NSData *dkey = [NSData dataWithBytes:&dk length:sizeof dk];
+        id<MTLDepthStencilState> ds = dss[dkey];
+        if (!ds) {
+            MTLDepthStencilDescriptor *d = [MTLDepthStencilDescriptor new];
+            d.depthCompareFunction = MTLCompareFunctionAlways;
+            d.depthWriteEnabled = dk.depth;
+            if (dk.stencil) {
+                MTLStencilDescriptor *sd = [MTLStencilDescriptor new];
+                sd.stencilCompareFunction = MTLCompareFunctionAlways;
+                sd.depthStencilPassOperation = MTLStencilOperationReplace;
+                sd.writeMask = dk.swmask;
+                d.frontFaceStencil = d.backFaceStencil = sd;
+            }
+            ds = [mgl_dev newDepthStencilStateWithDescriptor:d];
+            dss[dkey] = ds;
+        }
+        [enc setRenderPipelineState:ps];
+        [enc setDepthStencilState:ds];
+        c->enc_pipe = nil, c->enc_ds = nil; // the draw state cache no longer matches
+        [enc setStencilReferenceValue:c->clear_stencil & 0xff];
+        [enc setCullMode:MTLCullModeNone];
+        [enc setDepthBias:0 slopeScale:0 clamp:0];
+        [enc setViewport:(MTLViewport){0, 0, t->w, t->h, 0, 1}];
+        int x0 = 0, y0 = 0, x1 = t->w, y1 = t->h;
+        if (c->scissor_test) {
+            x0 = c->scissor[0] > 0 ? c->scissor[0] : 0, y0 = c->scissor[1] > 0 ? c->scissor[1] : 0;
+            if (c->scissor[0] + c->scissor[2] < x1) x1 = c->scissor[0] + c->scissor[2];
+            if (c->scissor[1] + c->scissor[3] < y1) y1 = c->scissor[1] + c->scissor[3];
+        }
+        if (x1 <= x0 || y1 <= y0) return;
+        [enc setScissorRect:(MTLScissorRect){(NSUInteger)x0, (NSUInteger)y0, (NSUInteger)(x1 - x0), (NSUInteger)(y1 - y0)}];
+        float v[4] = {c->clear_color[0], c->clear_color[1], c->clear_color[2], (float)c->clear_depth};
+        float vc[4] = {c->clear_color[0], c->clear_color[1], c->clear_color[2], c->clear_color[3]};
+        [enc setVertexBytes:v length:16 atIndex:0];
+        [enc setFragmentBytes:vc length:16 atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        c->enc_drawn = true;
+    }
+}
+
 MGL_THUNK(glClear) {
     struct mgl_ctx *c = mgl_cur();
     GLbitfield mask = ARG(0);
@@ -138,12 +243,11 @@ MGL_THUNK(glClear) {
     bool partial = (c->scissor_test && (c->scissor[0] > 0 || c->scissor[1] > 0 || c->scissor[0] + c->scissor[2] < t.w ||
                                         c->scissor[1] + c->scissor[3] < t.h)) ||
                    ((mask & GL_COLOR_BUFFER_BIT) && c->color_mask[0] != MTLColorWriteMaskAll) ||
-                   ((mask & GL_DEPTH_BUFFER_BIT) && !c->depth_mask);
+                   ((mask & GL_DEPTH_BUFFER_BIT) && !c->depth_mask) ||
+                   ((mask & GL_STENCIL_BUFFER_BIT) && (c->stencil_wmask[0] & 0xff) != 0xff);
     if (partial) {
-        static int warned;
-        if (warned++ < 8)
-            LOGE("mgl: partial glClear(%#x) (scissor %d,%d %dx%d of %dx%d, color mask %#x) done as a full clear", mask,
-                 c->scissor[0], c->scissor[1], c->scissor[2], c->scissor[3], t.w, t.h, c->color_mask[0]);
+        clear_quad(c, mask, &t);
+        return;
     }
     // merge with a clear that is still waiting for the same target
     if (c->pending_clear.on && same_target(&c->pending_clear.target, &t)) {
