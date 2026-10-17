@@ -193,10 +193,10 @@ static const struct fmt fmts[] = {
     {GL_RGB16F_ARB, MTLPixelFormatRGBA16Float, 8, 0, SW(Red, Green, Blue, One), 0, 0},
     {GL_RGBA32F_ARB, MTLPixelFormatRGBA32Float, 16, 0, SWID, 0, 0},
     {GL_RGB32F_ARB, MTLPixelFormatRGBA32Float, 16, 0, SW(Red, Green, Blue, One), 0, 0},
-    {0x822D /* R16F */, MTLPixelFormatR16Float, 2, 0, SW(Red, Zero, Zero, One), 0, 0},
-    {0x822E /* R32F */, MTLPixelFormatR32Float, 4, 0, SW(Red, Zero, Zero, One), 0, 0},
-    {0x822F /* RG16F */, MTLPixelFormatRG16Float, 4, 0, SW(Red, Green, Zero, One), 0, 0},
-    {0x8230 /* RG32F */, MTLPixelFormatRG32Float, 8, 0, SW(Red, Green, Zero, One), 0, 0},
+    {0x822D /* R16F */, MTLPixelFormatR16Float, 2, 0, SWID, 0, 0}, // missing channels read as (0, 0, 1) like in GL
+    {0x822E /* R32F */, MTLPixelFormatR32Float, 4, 0, SWID, 0, 0}, // missing channels read as (0, 0, 1) like in GL
+    {0x822F /* RG16F */, MTLPixelFormatRG16Float, 4, 0, SWID, 0, 0}, // missing channels read as (0, 1) like in GL
+    {0x8230 /* RG32F */, MTLPixelFormatRG32Float, 8, 0, SWID, 0, 0}, // missing channels read as (0, 1) like in GL
     {0x8C3A /* R11F_G11F_B10F */, MTLPixelFormatRG11B10Float, 4, 0, SW(Red, Green, Blue, One), 0, 0},
     {GL_LUMINANCE8, MTLPixelFormatR8Unorm, 1, 0, SW(Red, Red, Red, One), 0, 0},
     {GL_LUMINANCE, MTLPixelFormatR8Unorm, 1, 0, SW(Red, Red, Red, One), 0, 0},
@@ -207,8 +207,10 @@ static const struct fmt fmts[] = {
     {GL_LUMINANCE8_ALPHA8, MTLPixelFormatRG8Unorm, 2, 0, SW(Red, Red, Red, Green), 0, 0},
     {GL_LUMINANCE_ALPHA, MTLPixelFormatRG8Unorm, 2, 0, SW(Red, Red, Red, Green), 0, 0},
     {2, MTLPixelFormatRG8Unorm, 2, 0, SW(Red, Red, Red, Green), 0, 0},
-    {0x8229 /* R8 */, MTLPixelFormatR8Unorm, 1, 0, SW(Red, Zero, Zero, One), 0, 0},
-    {0x822B /* RG8 */, MTLPixelFormatRG8Unorm, 2, 0, SW(Red, Green, Zero, One), 0, 0},
+    {0x8229 /* R8 */, MTLPixelFormatR8Unorm, 1, 0, SWID, 0, 0}, // missing channels read as (0, 0, 1) like in GL
+    {0x822B /* RG8 */, MTLPixelFormatRG8Unorm, 2, 0, SWID, 0, 0}, // missing channels read as (0, 1) like in GL
+    {0x822A /* R16 */, MTLPixelFormatR16Unorm, 2, 0, SWID, 0, 0}, // missing channels read as (0, 0, 1) like in GL
+    {0x822C /* RG16 */, MTLPixelFormatRG16Unorm, 4, 0, SWID, 0, 0}, // missing channels read as (0, 1) like in GL
     {GL_COMPRESSED_RGB_S3TC_DXT1_EXT, MTLPixelFormatBC1_RGBA, 0, 8, SW(Red, Green, Blue, One), 0, 0},
     {GL_COMPRESSED_RGBA_S3TC_DXT1_EXT, MTLPixelFormatBC1_RGBA, 0, 8, SWID, 0, 0},
     {GL_COMPRESSED_RGBA_S3TC_DXT3_EXT, MTLPixelFormatBC2_RGBA, 0, 16, SWID, 0, 0},
