@@ -47,6 +47,7 @@ static void ctx_defaults(struct mgl_ctx *c) {
     c->unpack_align = c->pack_align = 4;
     c->default_fbo.draw_bufs[0] = GL_BACK;
     c->default_fbo.read_buf = GL_BACK;
+    mgl_ff_defaults(c);
 }
 
 struct mgl_ctx *mgl_cur(void) {
@@ -1036,7 +1037,7 @@ static uint64_t text_hash(const uint8_t *p, uint32_t n) {
 // The shader for a program text: translated once, compiled in the background
 // (low priority; a draw that needs it first compiles it right away). Metal's
 // shader cache makes compiles cheap from the second run on.
-static struct mgl_shader *shader_for(const char *text, uint32_t len) {
+struct mgl_shader *mgl_shader_for(const char *text, uint32_t len) {
     uint64_t h = text_hash((const uint8_t *)text, len);
     pthread_mutex_lock(&compile_lock);
     struct mgl_shader *sh = sh_table[h & (SH_BUCKETS - 1)];
@@ -1086,7 +1087,7 @@ MGL_THUNK(glProgramStringARB) {
     struct mgl_prog *p = mgl_prog_get(target == GL_VERTEX_PROGRAM_ARB ? c->vp : c->fp, false);
     if (!p) return;
     p->target = target;
-    p->sh = shader_for(ARGS(3), ARG(2));
+    p->sh = mgl_shader_for(ARGS(3), ARG(2));
 }
 
 static void set_param(float (*arr)[4], uint32_t index, uint32_t count, gaddr_t src, int max) {

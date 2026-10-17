@@ -22,6 +22,8 @@
 #define MGL_COLOR_ATTS 8
 #define MGL_ENVS 256
 #define MGL_LOCALS 256
+#define MGL_FF_UNITS 8
+enum { MGL_FF_POSITION = 0, MGL_FF_COLOR = 3, MGL_FF_TEXCOORD = 8 }; // + unit
 
 // --- objects ---------------------------------------------------------------------------------
 struct mgl_sampler_params {
@@ -68,6 +70,7 @@ struct mgl_shader {
 };
 enum { SH_QUEUED = 1, SH_COMPILING, SH_DONE };
 bool mgl_shader_ready(struct mgl_shader *s); // compiles now or waits for a background compile
+struct mgl_shader *mgl_shader_for(const char *text, uint32_t len); // shared per program text
 
 struct mgl_prog {
     GLuint name;
@@ -123,6 +126,18 @@ struct mgl_ctx {
     GLuint vp, fp;
     bool vp_on, fp_on;
     float vp_env[MGL_ENVS][4], fp_env[MGL_ENVS][4];
+
+    // fixed function (mgl_ff.m): conventional arrays live in ff_attr at the
+    // attribute slots the generated vertex program reads (MGL_FF_*)
+    struct mgl_attrib ff_attr[MGL_ATTRIBS];
+    float ff_cur[MGL_ATTRIBS][4];   // current color / texture coordinates
+    int client_unit;
+    GLenum matrix_mode;
+    struct mgl_mstack { float m[32][16]; int top; } mv, proj, texm[MGL_FF_UNITS];
+    uint16_t ff_tex2d, ff_texcube;  // texture enables per unit
+    GLenum tex_env[MGL_FF_UNITS];
+    bool fog;
+    struct mgl_prog ff_vp, ff_fp;   // generated programs of the current draw
     GLuint draw_fbo, read_fbo, rb;
     struct mgl_fbo default_fbo;
 
@@ -197,6 +212,11 @@ bool mgl_fbo_target(struct mgl_ctx *c, GLuint fbo, bool draw, struct mgl_target 
 void mgl_blit_quad(struct mgl_ctx *c, id<MTLTexture> src, int src_level, const float src_rect[4], id<MTLTexture> dst,
                    const int dst_rect[4], bool linear, bool flip_dst_rows);
 void mgl_ensure_default_fb(struct mgl_ctx *c);
+
+// fixed function (mgl_ff.m): generated programs for the disabled program stages
+struct mgl_prog *mgl_ff_vertex(struct mgl_ctx *c);
+struct mgl_prog *mgl_ff_fragment(struct mgl_ctx *c);
+void mgl_ff_defaults(struct mgl_ctx *c);
 
 // format helpers (mgl_objects.m)
 const char *mgl_pf_name(MTLPixelFormat pf);

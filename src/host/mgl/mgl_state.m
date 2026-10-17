@@ -30,13 +30,18 @@ static void set_cap(GLenum cap, bool on) {
     case GL_FRAMEBUFFER_SRGB: c->srgb = on; break;
     case GL_VERTEX_PROGRAM_ARB: c->vp_on = on; break;
     case GL_FRAGMENT_PROGRAM_ARB: c->fp_on = on; break;
+    case GL_FOG: c->fog = on; break;
+    case GL_TEXTURE_2D:
+        if (c->active_unit < MGL_FF_UNITS) c->ff_tex2d = (c->ff_tex2d & ~(1u << c->active_unit)) | (uint16_t)on << c->active_unit;
+        break;
+    case GL_TEXTURE_CUBE_MAP:
+        if (c->active_unit < MGL_FF_UNITS)
+            c->ff_texcube = (c->ff_texcube & ~(1u << c->active_unit)) | (uint16_t)on << c->active_unit;
+        break;
     // no effect with programs / not needed
     case GL_DITHER:
     case GL_MULTISAMPLE:
     case GL_LIGHTING:
-    case GL_FOG:
-    case GL_TEXTURE_2D:
-    case GL_TEXTURE_CUBE_MAP:
     case GL_TEXTURE_3D:
     case GL_NORMALIZE:
     case GL_COLOR_MATERIAL:
@@ -55,6 +60,10 @@ static void set_cap(GLenum cap, bool on) {
             break;
         }
         if (cap >= GL_LIGHT0 && cap <= GL_LIGHT7) break;
+        if (cap >= GL_TEXTURE_GEN_S && cap <= GL_TEXTURE_GEN_Q) { // fixed-function texgen: off is the default
+            if (on) unsupported_cap(cap, on);
+            break;
+        }
         unsupported_cap(cap, on);
     }
 }
@@ -226,32 +235,6 @@ MGL_THUNK(glVertexAttrib4f) {
 MGL_THUNK(glVertexAttrib4fv) {
     if (ARG(0) < MGL_ATTRIBS) memcpy(mgl_cur()->cur_attr[ARG(0)], ARGP(1), 16);
 }
-
-// --- fixed function (recorded, not drawn yet) --------------------------------------------------
-MGL_THUNK(glMatrixMode) {}
-MGL_THUNK(glLoadIdentity) {}
-MGL_THUNK(glLoadMatrixf) {}
-MGL_THUNK(glMultMatrixf) {}
-MGL_THUNK(glPushMatrix) {}
-MGL_THUNK(glPopMatrix) {}
-MGL_THUNK(glTranslatef) {}
-MGL_THUNK(glScalef) {}
-MGL_THUNK(glTexEnvf) {}
-MGL_THUNK(glTexEnvi) {}
-MGL_THUNK(glTexEnvfv) {}
-MGL_THUNK(glClientActiveTexture) {}
-MGL_THUNK(glEnableClientState) {}
-MGL_THUNK(glDisableClientState) {}
-MGL_THUNK(glVertexPointer) {}
-MGL_THUNK(glTexCoordPointer) {}
-MGL_THUNK(glColorPointer) {}
-MGL_THUNK(glNormalPointer) {}
-MGL_THUNK(glColor4f) {}
-MGL_THUNK(glColor4fv) {}
-MGL_THUNK(glShadeModel) {}
-MGL_THUNK(glFogf) {}
-MGL_THUNK(glFogi) {}
-MGL_THUNK(glFogfv) {}
 
 // --- misc ------------------------------------------------------------------------------------
 MGL_THUNK(glHint) {}

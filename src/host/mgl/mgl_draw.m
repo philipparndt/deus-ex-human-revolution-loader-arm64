@@ -15,7 +15,7 @@ uint64_t mgl_serial = 1;
 
 // DXH_METAL_STATS: counters, logged once per second from the present.
 static struct {
-    unsigned draws, skip_ff, skip_prog, skip_target, skip_pipe, skip_vtx, skip_scissor, passes, clears, presents, no_drawable;
+    unsigned draws, ff, skip_ff, skip_prog, skip_target, skip_pipe, skip_vtx, skip_scissor, passes, clears, presents, no_drawable;
 } mst;
 #define STAT(x) (mst.x++)
 _Atomic uint64_t mgl_completed;
@@ -398,17 +398,17 @@ static MTLVertexFormat vertex_format(const struct mgl_attrib *a, int *bytes) {
 
 // Binds vertex buffers and fills the layout part of the pipeline key. Client
 // arrays (no buffer) are copied: count = vertices needed (first + count).
-static bool bind_vertices(struct mgl_ctx *c, id<MTLRenderCommandEncoder> enc, struct mgl_shader *vp, struct vtx_layout *vl,
-                          uint32_t vertices) {
+static bool bind_vertices(id<MTLRenderCommandEncoder> enc, struct mgl_shader *vp, struct mgl_attrib *attrs,
+                          float (*cur)[4], struct vtx_layout *vl, uint32_t vertices) {
     memset(vl, 0, sizeof *vl);
     for (int i = 0; i < MGL_ATTRIBS; i++) {
         if (!(vp->info.attribs >> i & 1)) continue;
-        struct mgl_attrib *a = &c->attr[i];
+        struct mgl_attrib *a = &attrs[i];
         if (!a->enabled) {
             vl->fmt[i] = MTLVertexFormatFloat4;
             vl->stride[i] = 16;
             vl->step[i] = MTLVertexStepFunctionConstant;
-            [enc setVertexBytes:c->cur_attr[i] length:16 atIndex:i];
+            [enc setVertexBytes:cur[i] length:16 atIndex:i];
             continue;
         }
         int bytes;
@@ -537,10 +537,12 @@ static void bind_constants(id<MTLRenderCommandEncoder> enc, bool vertex, const f
 static id<MTLRenderCommandEncoder> prepare_draw(struct mgl_ctx *c, uint32_t vertices) {
     struct mgl_prog *vp = c->vp_on ? mgl_prog_get(c->vp, false) : NULL;
     struct mgl_prog *fp = c->fp_on ? mgl_prog_get(c->fp, false) : NULL;
-    if (!vp || !fp) {
-        warn_once("fixed-function draw skipped (no vertex or fragment program)");
-        return STAT(skip_ff), nil;
-    }
+    // disabled stages run generated fixed-function programs (mgl_ff.m)
+    bool ff_vertex = !vp;
+    if (!vp) vp = mgl_ff_vertex(c);
+    if (!fp) fp = mgl_ff_fragment(c);
+    if (!vp || !fp) return STAT(skip_ff), nil;
+    if (ff_vertex || !c->fp_on) STAT(ff);
     struct mgl_shader *vs = vp->sh, *fs = fp->sh;
     uint64_t tw = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (!vs || !fs || !mgl_shader_ready(vs) || !mgl_shader_ready(fs)) return STAT(skip_prog), nil;
@@ -552,7 +554,8 @@ static id<MTLRenderCommandEncoder> prepare_draw(struct mgl_ctx *c, uint32_t vert
 
     struct pipe_key k;
     memset(&k, 0, sizeof k);
-    if (!bind_vertices(c, enc, vs, &k.vl, vertices)) return STAT(skip_vtx), nil;
+    if (!bind_vertices(enc, vs, ff_vertex ? c->ff_attr : c->attr, ff_vertex ? c->ff_cur : c->cur_attr, &k.vl, vertices))
+        return STAT(skip_vtx), nil;
     k.vp = vs->serial, k.fp = fs->serial;
     for (int i = 0; i < MGL_COLOR_ATTS; i++) {
         k.color_pf[i] = t->color[i] ? (uint16_t)t->color[i].pixelFormat : 0;
@@ -640,8 +643,9 @@ static void draw_elements(struct mgl_ctx *c, GLenum mode, GLsizei count, GLenum 
         // client vertex arrays need the highest index
         uint32_t vertices = 0;
         bool client = false;
+        struct mgl_attrib *attrs = c->vp_on ? c->attr : c->ff_attr;
         for (int i = 0; i < MGL_ATTRIBS; i++)
-            if (c->attr[i].enabled && !c->attr[i].buf) client = true;
+            if (attrs[i].enabled && !attrs[i].buf) client = true;
         if (client) {
             for (GLsizei i = 0; i < count; i++) {
                 uint32_t v = isize == 4 ? ((const uint32_t *)idx)[i] : isize == 2 ? ((const uint16_t *)idx)[i] : idx[i];
@@ -952,9 +956,9 @@ MGL_THUNK(CGLFlushDrawable) {
         if (now - last > 1000000000ull) {
             last = now;
             LOGI("mgl: ctx %p layer %p view %dx%d fb %dx%d: %u presents (%u without drawable), %u draws, %u passes, %u "
-                 "clears; skipped: %u fixed-function, %u program, %u target, %u vertex, %u pipeline, %u scissor",
+                 "clears, %u fixed-function; skipped: %u fixed-function, %u program, %u target, %u vertex, %u pipeline, %u scissor",
                  (void *)c->cgl, (__bridge void *)c->layer, c->view_w, c->view_h, (int)c->fb_color.width,
-                 (int)c->fb_color.height, mst.presents, mst.no_drawable, mst.draws, mst.passes, mst.clears, mst.skip_ff,
+                 (int)c->fb_color.height, mst.presents, mst.no_drawable, mst.draws, mst.passes, mst.clears, mst.ff, mst.skip_ff,
                  mst.skip_prog, mst.skip_target, mst.skip_vtx, mst.skip_pipe, mst.skip_scissor);
             memset(&mst, 0, sizeof mst);
         }
