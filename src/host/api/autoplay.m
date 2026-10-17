@@ -518,8 +518,9 @@ static int hud_number(const struct vision_text *t) {
     int val = 0, digits = 0;
     const char *p = t->s;
     while (*p && !(*p >= '0' && *p <= '9')) p++;
-    for (; *p >= '0' && *p <= '9' && digits < 4; p++) val = val * 10 + (*p - '0'), digits++;
-    return digits >= 2 && digits <= 3 ? val : -1;
+    // the health bar's tick marks after the number read as more "1"s: three digits at most
+    for (; *p >= '0' && *p <= '9' && digits < 3; p++) val = val * 10 + (*p - '0'), digits++;
+    return digits >= 2 ? val : -1;
 }
 
 static int hud_health(const struct vision *v) {
@@ -527,7 +528,7 @@ static int hud_health(const struct vision *v) {
         const struct vision_text *t = &v->text[i];
         if (t->x + t->w / 2 > 0.12 || t->y + t->h / 2 > 0.08) continue;
         int h = hud_number(t);
-        if (h >= 0 && h <= 200) return h;
+        if (h > 0 && h <= 200) return h; // 0: dying, the game over screen tells
     }
     return -1;
 }
