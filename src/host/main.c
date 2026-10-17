@@ -188,6 +188,10 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (strcmp(argv[1], "--test") == 0) return run_test_objects(argc - 2, argv + 2);
+    if (strcmp(argv[1], "--bench-thunks") == 0) {
+        extern int bench_thunks_main(int argc, char **argv);
+        return bench_thunks_main(argc - 2, argv + 2);
+    }
     if (strcmp(argv[1], "--metal-precompile") == 0) {
         extern int mgl_precompile_main(int argc, char **argv);
         return mgl_precompile_main(argc - 2, argv + 2);
