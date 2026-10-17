@@ -1,0 +1,129 @@
+# Metal renderer design (GL → Metal)
+
+Goal: draw the game through Metal instead of Apple's OpenGL, behind
+`DXH_METAL=1` until it is on par. Why:
+
+- **Stutter.** Apple's GL-on-Metal compiles every shader + render state
+  combination at its first draw (~10 ms each) and keeps nothing between runs,
+  so every session stutters through the same compiles. With our own Metal
+  path, shaders are compiled when the game loads them (in the loading screen,
+  in parallel), and Metal's on-disk cache makes later starts nearly free.
+- **Control.** Pipeline caching, render pass batching, constant uploads and
+  resource sync become ours to optimize.
+- **Future.** Apple's OpenGL is deprecated; this removes the dependency.
+
+## What the game uses (measured)
+
+Detroit hub, a few minutes of play with `DXH_THUNK_STATS=10`:
+
+| per frame (40–70 fps) | count |
+|---|---|
+| `glDrawElementsBaseVertex` | 700–1750 |
+| instanced draws / `glDrawArrays` | 20–70 / 40–70 |
+| `glProgramEnvParameter4fvARB` (one vec4 each) | 7k–16k |
+| `glProgramLocalParameters4fvEXT` | 1.6k–3.3k |
+| `glBindProgramARB` | 450–800 |
+| `glBindTexture` | 750–1500 |
+| `glVertexAttribPointer` | 1.2k–3.3k |
+| `glBindFramebuffer` (render passes) | ~45 |
+| framebuffer attachment changes | ~250 |
+| `CGLLockContext` / `Unlock` | 6k–13k |
+| `glProgramStringARB` (shader streaming) | ~140 per second |
+
+About 80 of the 261 imported GL/CGL functions are called at all. The renderer
+is the D3D9-style path Feral ported: ARB assembly programs converted from
+`vs_3_0`/`ps_3_0` (4590 fragment, 105 vertex programs in Detroit), VBOs with
+`glVertexAttribPointer`, FBOs with renderbuffers, DXT textures, plus a little
+fixed-function for 2D (`glTexEnvf`, `glMatrixMode`/`glLoadMatrixf`,
+`glVertexPointer`, `glAlphaFunc`). No GLSL, transform feedback or queries
+were seen.
+
+## Shaders (done: `src/host/mtl/arb2msl.c`)
+
+ARB vertex/fragment programs (with the NV_*_program2/3 options the game uses)
+are translated to MSL text. Validation with `tools/arb2msl/`:
+
+- `compile_test.m`: all 4695 programs translate and compile (Metal, M1 Max).
+  Uncached ~45 ms compile + ~20 ms pipeline per program; from Metal's cache
+  ~0.1 ms.
+- `render_test.m`: each program rendered with Apple's GL and with Metal from
+  identical random constants, varyings and textures; pixels compared. Edge
+  cases matched to Apple's GL (POW = exp2(y·log2 x) with 0 for x = 0, NaN for
+  x < 0; LG2 without abs; RSQ with abs). Vertex programs: 104/105 match (1
+  untestable by the harness).
+
+Layout conventions (see `arb2msl.h`): the vertex function flips clip y and maps
+z to [0, 1], so render targets keep GL's row order (row 0 = bottom). Textures
+are uploaded unchanged, `fragment.position` and `DDY` need no fix-up, the front
+face winding is inverted, and the image is flipped once when presented.
+
+Still to add in the translator: alpha test (`glAlphaFunc`) and fog as a
+generated fragment epilogue (function constants), and a fixed-function
+"program" for the 2D draws.
+
+## Architecture
+
+New module `src/host/mgl/` implements the ~80 used entry points on Metal. With
+`DXH_METAL=1` the GL thunks call `mgl_*` instead of the system GL; everything
+else (guest, CGL context creation API) stays the same.
+
+**State.** One GL state struct per context: bound programs and their env/local
+parameter arrays, texture units, vertex attribute pointers and divisors, VBO /
+IBO bindings, blend / depth / stencil / cull / color mask / scissor / viewport /
+polygon offset / alpha test, FBO bindings. GL calls only update this struct
+(cheap), Metal work happens at draws.
+
+**Draws.** At a draw the current state is turned into:
+- a pipeline: key = (vertex program, fragment program, vertex layout,
+  attachment formats, blend, color mask, alpha test, sample count), cached in a
+  hash map; pipelines are created from already-compiled functions.
+- depth-stencil state and sampler states: small caches by key.
+- constants: the used ranges of env/local parameters are copied into a
+  per-frame ring buffer (`setVertexBuffer:offset:` / `setFragmentBuffer:offset:`).
+  15k single-vec4 env updates per frame then cost a memcpy, not a GL call.
+
+**Render passes.** The FBO binding plus its attachments define a pass. A pass
+starts lazily at the first draw or clear after a binding change; `glClear` at
+the start of a pass becomes a load action, later clears a full-screen quad.
+Passes end on FBO change, blit, readback, mipmap generation or present.
+
+**Buffers.** VBOs/IBOs are MTLBuffers in shared memory. Zero-copy where
+possible: `newBufferWithBytesNoCopy` over page-aligned guest memory, so
+`glMapBuffer` returns a guest pointer without the current shadow copies.
+`glBufferData` (orphaning) gives the buffer new storage if the GPU may still
+read the old one; client-side arrays go through the ring buffer.
+
+**Textures.** MTLTextures, BC1–3 (DXT) natively, luminance/alpha formats via
+texture swizzles, `GL_TEXTURE_COMPARE_MODE` → comparison samplers. Renderbuffers
+are textures too.
+
+**Shader compilation.** `glProgramStringARB` translates immediately and queues
+the Metal compile on a worker pool; most programs arrive in the loading screen,
+so compiles finish before their first draw. A draw whose function is not
+ready waits (rare). Compiled pipelines go into an `MTLBinaryArchive` in the
+user's cache directory, so even pipeline creation is cached across runs.
+
+**Present.** `CGLFlushDrawable` blits the default framebuffer (flipped,
+scaled: the render scale / HUD logic of `gl_scale.c` moves here) to a
+CAMetalLayer drawable in the game window and commits the frame.
+
+**Sync.** `glFinish`, `APPLE_fence`, `glReadPixels` wait for the relevant
+command buffer. CGL locks become no-ops (single encoder thread).
+
+## Milestones
+
+1. **Done:** shader translator and test tools.
+2. **Main menu in Metal:** context + present, textures, buffers, state,
+   draws with translated shaders, 2D fixed-function, alpha test.
+3. **Detroit renders correctly:** FBO passes and post-processing, shadow
+   maps, instancing, blits, readbacks, mipmaps. Compare screenshots against
+   the GL path (autoplay harness `shot`) and use Metal frame capture.
+4. **No stutter:** async compile + binary archive, then performance work
+   (constant ring, pipeline cache, fewer pass breaks).
+5. **Parity and default:** render scale, HUD, movies, remaining edge cases;
+   switch the default once it is stable.
+
+Risks: GL semantics the tests do not cover (exact clear/blit/sRGB behaviour,
+undefined behaviour the game relies on), CPU/GPU sync bugs with zero-copy
+buffers, and the long tail of state combinations. The GL path stays as the
+reference throughout.

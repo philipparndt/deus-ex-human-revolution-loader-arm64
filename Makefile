@@ -144,7 +144,18 @@ run: native-dxcpu
 run-rosetta: $(ROSETTA_DIR)/dxhost
 	$(ROSETTA_DIR)/dxhost "$(HR_APP)"
 
+# ARB program -> MSL translator tests (docs/METAL.md); input: a DXH_GLPROG_STATS=<dir> dump
+ARB2MSL_FLAGS := -std=gnu11 -O1 -g -Wall -Wno-unused-parameter -Wno-deprecated-declarations -fobjc-arc \
+	-framework Foundation -framework Metal -framework OpenGL
+arb2msl-tools: build/tools/arb2msl-test build/tools/arb2msl-render
+build/tools/arb2msl-%: tools/arb2msl/%_test.m src/host/mtl/arb2msl.c src/host/mtl/arb2msl.h
+	@mkdir -p $(dir $@)
+	$(CC) $(ARB2MSL_FLAGS) src/host/mtl/arb2msl.c $< -o $@
+build/tools/arb2msl-test: tools/arb2msl/compile_test.m src/host/mtl/arb2msl.c src/host/mtl/arb2msl.h
+	@mkdir -p $(dir $@)
+	$(CC) $(ARB2MSL_FLAGS) src/host/mtl/arb2msl.c $< -o $@
+
 clean:
 	rm -rf build
 
-.PHONY: all native native-dxcpu run run-rosetta clean
+.PHONY: all native native-dxcpu run run-rosetta clean arb2msl-tools
