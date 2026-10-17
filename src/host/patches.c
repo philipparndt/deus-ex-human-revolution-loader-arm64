@@ -110,8 +110,60 @@ static void patch_hr_inflate_job(int32_t slide) {
     LOGI("patch: HR resource inflate jobs run natively (%#x -> %#x)", site, native);
 }
 
+// Deus Ex: Human Revolution: the engine's shader text generation (0xa35b20,
+// one call site in the program creation at 0xa35600) goes through a host cache
+// (api/hr_shadertext.c). The call becomes a call into a cave:
+//     text = lookup(obj, type_ptr, arg3); if (!text) { text = generate(...); store(text, obj, type_ptr, arg3); }
+static void patch_hr_shader_text(int32_t slide) {
+    gaddr_t call = 0xa356b7 + (uint32_t)slide, fn = 0xa35b20 + (uint32_t)slide;
+    static const uint8_t prologue[] = {0x55, 0x89, 0xE5, 0x53, 0x57, 0x56, 0x81, 0xEC, 0xFC, 0x04, 0x00, 0x00};
+    if (!site_matches(fn, prologue, sizeof prologue)) return;
+    const uint8_t *c = g2h(call);
+    int32_t rel;
+    memcpy(&rel, c + 1, 4);
+    if (c[0] != 0xE8 || call + 5 + (uint32_t)rel != fn) return;
+    gaddr_t lookup = hostsym_lookup("_dxh_hr_shader_text_lookup"), store = hostsym_lookup("_dxh_hr_shader_text_store");
+    if (!lookup || !store) return;
+    // entry: [esp] = return, [esp+4] obj, [esp+8] type_ptr, [esp+12] arg3
+    static const uint8_t push3[] = {0xFF, 0x74, 0x24, 0x0C, 0xFF, 0x74, 0x24, 0x0C, 0xFF, 0x74, 0x24, 0x0C};
+    uint8_t cave[96];
+    int n = 0;
+    gaddr_t k = cave_alloc(sizeof cave);
+    if (!k) return;
+#define EMIT(...) do { const uint8_t b_[] = {__VA_ARGS__}; memcpy(cave + n, b_, sizeof b_); n += sizeof b_; } while (0)
+#define CALL(to) do { int32_t r_ = (int32_t)((to) - (k + n + 5)); cave[n] = 0xE8; memcpy(cave + n + 1, &r_, 4); n += 5; } while (0)
+    memcpy(cave + n, push3, sizeof push3), n += sizeof push3; // obj, type_ptr, arg3
+    CALL(lookup);
+    EMIT(0x83, 0xC4, 0x0C);       // add esp, 12
+    EMIT(0x85, 0xC0);             // test eax, eax
+    EMIT(0x75, 0x00);             // jnz done (patched below)
+    int jnz = n - 1;
+    memcpy(cave + n, push3, sizeof push3), n += sizeof push3;
+    CALL(fn);                     // the engine's generation
+    EMIT(0x83, 0xC4, 0x0C);       // add esp, 12
+    EMIT(0x50);                   // push eax (keep the result)
+    EMIT(0xFF, 0x74, 0x24, 0x10); // push arg3      ([esp+16])
+    EMIT(0xFF, 0x74, 0x24, 0x10); // push type_ptr  ([esp+16] after the push)
+    EMIT(0xFF, 0x74, 0x24, 0x10); // push obj
+    EMIT(0x50);                   // push eax (text)
+    CALL(store);
+    EMIT(0x83, 0xC4, 0x10);       // add esp, 16
+    EMIT(0x58);                   // pop eax
+    cave[jnz] = (uint8_t)(n - (jnz + 1));
+    EMIT(0xC3);                   // done: ret
+#undef EMIT
+#undef CALL
+    memcpy(g2h(k), cave, n);
+    uint8_t ins[5] = {0xE8};
+    int32_t nrel = (int32_t)(k - (call + 5));
+    memcpy(ins + 1, &nrel, 4);
+    code_write(call, ins, sizeof ins);
+    LOGI("patch: HR shader text generation goes through the host cache (%#x -> cave %#x)", call, k);
+}
+
 void patches_apply(struct image *exe) {
     if (getenv("DXH_NO_PATCHES")) return;
     patch_hr_movie_due(exe->slide);
     patch_hr_inflate_job(exe->slide);
+    patch_hr_shader_text(exe->slide);
 }
