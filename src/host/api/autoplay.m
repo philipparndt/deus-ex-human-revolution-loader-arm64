@@ -19,9 +19,10 @@
 // Screen-aware commands (text recognition of the presented frame, Vision):
 //   start [TIMEOUT]              from launch (or any menu) into the game: waits through the
 //                                intro, clicks "SPIEL FORTSETZEN", waits for loading (600 s)
-//   play MINUTES                 start, then play: head for the objective markers, turn away
-//                                from walls, recover from menus, dialogs and death (load the
-//                                last save); writes report.txt (deaths, stuck, health, ...)
+//   play MINUTES                 start, then play: head for the objective marker, use doors
+//                                ("E Benutzen"), detour around obstacles, recover from menus,
+//                                dialogs and death (load the last save); writes report.txt
+//                                (waypoints reached, deaths, stuck, health, ...)
 //   waitfor "TEXT[|TEXT]" [S]    wait until one of the texts is on screen (120 s)
 //   menu "TEXT" [S]              click the menu entry / button with this text, verified
 //   state                        log the recognised screen (menu, loading, in game, ...)
@@ -430,6 +431,17 @@ static void *shots_thread(void *arg) {
 
 // --- screen text ----------------------------------------------------------------------------------------
 
+// A text on screen; entries that end the game ("ZURÜCK ZUM HAUPTMENÜ", "SPIEL
+// BEENDEN") only when asked for by name, so "ZURUCK" never picks them.
+static const struct vision_text *find_entry(const struct vision *v, const char *want) {
+    bool leave = vision_match(want, "HAUPTMEN") || vision_match(want, "BEENDEN");
+    for (int i = 0; i < v->n; i++)
+        if (vision_match(v->text[i].s, want) &&
+            (leave || (!vision_match(v->text[i].s, "HAUPTMEN") && !vision_match(v->text[i].s, "BEENDEN"))))
+            return &v->text[i];
+    return NULL;
+}
+
 // Wait until one of the texts (separated by '|') is on screen; the match or NULL.
 static bool wait_text(const char *alts, double timeout, struct vision *v, const struct vision_text **hit) {
     double end = cb_now() + timeout;
@@ -439,7 +451,7 @@ static bool wait_text(const char *alts, double timeout, struct vision *v, const 
             strlcpy(buf, alts, sizeof buf);
             for (char *s = buf, *t; s; s = t) {
                 if ((t = strchr(s, '|'))) *t++ = 0;
-                const struct vision_text *x = vision_find(v, s);
+                const struct vision_text *x = find_entry(v, s);
                 if (x) {
                     if (hit) *hit = x;
                     return true;
@@ -479,7 +491,7 @@ static bool menu_choose(const char *text, double timeout) {
             double gx = y->x + y->w / 2, gy = y->y + y->h / 2;
             bool still = fabs(gx - fx) < 0.01 && fabs(gy - fy) < 0.01;
             v = v2, fx = gx, fy = gy;
-            x = vision_find(&v, text);
+            x = find_entry(&v, text);
             if (still || !x) break;
         }
         if (!x) continue;
@@ -527,7 +539,7 @@ static int hud_health(const struct vision *v) {
 
 // Objective markers ("M5 83 M", "S2 64 M"): kind letter, number, distance and screen x.
 struct marker {
-    char kind;
+    char kind, id[4]; // 'M' / 'S', "M5"
     int dist;
     double x, y;
 };
@@ -539,7 +551,7 @@ static int hud_markers(const struct vision *v, struct marker *out, int max) {
         const char *p = t->s;
         while (*p == ' ' || *p == '|') p++;
         if ((*p != 'M' && *p != 'S') || p[1] < '1' || p[1] > '9') continue;
-        struct marker m = {*p, -1, t->x + t->w / 2, t->y + t->h / 2};
+        struct marker m = {*p, {p[0], p[1]}, -1, t->x + t->w / 2, t->y + t->h / 2};
         // the distance is in the same text or in the next one on the same line
         const char *q = p + 2;
         while (*q >= '0' && *q <= '9') q++;
@@ -566,16 +578,20 @@ static bool hud_visible(const struct vision *v) {
     return hud_markers(v, m, 4) > 0;
 }
 
+static bool use_prompt(const struct vision *v, char *title, size_t size);
+
 static enum state classify(const struct vision *v) {
     if (!v->ok) return ST_NONE;
     if (vision_find(v, "LETZTEN SPIELSTAND LADEN") || vision_find(v, "GAME OVER")) return ST_GAMEOVER;
     if (vision_find(v, "ANNEHMEN") || vision_find(v, "ABBRECHEN")) return ST_DIALOG;
     if (vision_find(v, "SPIEL FORTSETZEN") || vision_find(v, "NEUES SPIEL")) return ST_MENU;
     if (vision_find(v, "SUBROUTINE") || vision_find(v, "COMPILING DATA")) return ST_LOADING;
-    if (vision_find(v, "SPIEL SPEICHERN") || vision_find(v, "ZURUCK ZUM SPIEL") || vision_find(v, "FORTSETZEN"))
+    if (vision_find(v, "Pause-Men") || vision_find(v, "WEITERSPIELEN") || vision_find(v, "SPIEL SPEICHERN") ||
+        vision_find(v, "ZURUCK ZUM SPIEL") || vision_find(v, "FORTSETZEN"))
         return ST_PAUSE;
     if (vision_find(v, "TASTE") || vision_find(v, "DRUCKEN SIE") || vision_find(v, "PRESS")) return ST_PROMPT;
-    if (hud_visible(v)) return ST_GAME;
+    char title[64];
+    if (hud_visible(v) || use_prompt(v, title, sizeof title)) return ST_GAME; // the "E Benutzen" box: not a pop-up
     if (v->n == 0) return ST_LOADING; // black, fades, movies without text
     return ST_UNKNOWN;
 }
@@ -614,6 +630,26 @@ static enum state handle_screen(void) {
     last_screen = v;
     enum state s = classify(&v);
     if (s != ST_UNKNOWN) streak = 0;
+    // loop guard: the same screen again and again (e.g. a dialog that leads back to
+    // the menu that opened it): log it, a screenshot, another way out
+    static double seen_at[ST_UNKNOWN + 1][8];
+    static int guard;
+    if (s != ST_GAME && s != ST_NONE && s != ST_LOADING && (s != ST_UNKNOWN || stats.game_secs > 0)) {
+        double *t = seen_at[s]; // (the intro is unknown screens for a while)
+        memmove(t + 1, t, sizeof seen_at[s] - sizeof *t);
+        t[0] = cb_now();
+        if (t[7] && t[0] - t[7] < 60) {
+            LOGE("bot: loop: \"%s\" 8 times within a minute, trying %s", state_names[s],
+                 guard % 2 ? "WEITERSPIELEN" : "Esc");
+            vision_log(&v, "loop");
+            shot("loop");
+            memset(t, 0, sizeof seen_at[s]);
+            if (guard++ % 2 == 0) tap(kVK_Escape);
+            else menu_choose("WEITERSPIELEN", 3);
+            sleep_s(1);
+            return s;
+        }
+    }
     static enum state last = ST_NONE;
     if (s != last) {
         LOGI("bot: state: %s", state_names[s]);
@@ -631,32 +667,58 @@ static enum state handle_screen(void) {
         shot("gameover");
         menu_choose("LETZTEN SPIELSTAND LADEN", 5);
         break;
-    case ST_DIALOG:
+    case ST_DIALOG: // confirmations (quit, back to the main menu, load): always cancel
         stats.dialogs++;
+        LOGI("bot: dialog \"%s\": cancel", v.n ? v.text[0].s : "");
         menu_choose("ABBRECHEN", 5);
         break;
-    case ST_PAUSE:
+    case ST_PAUSE: // back to the game, Esc if the entry is not found or does not react
         stats.pauses++;
-            tap(kVK_Escape); // back to the game
+        if (!vision_find(&v, "WEITERSPIELEN") || !menu_choose("WEITERSPIELEN", 3)) tap(kVK_Escape);
         sleep_s(1);
         break;
     case ST_PROMPT:
         stats.prompts++;
-            tap(kVK_Space);
+        tap(kVK_Space);
         sleep_s(1);
         break;
     case ST_UNKNOWN: { // intro texts, pop-ups (tutorial, terminal, conversation): wait; in play close them
         stats.unknown++;
         if (streak == 0) since = cb_now();
-        if (vision_find(&v, "ZURUCK")) { // a sub menu (e.g. the difficulty after "new game"): back
+        if (find_entry(&v, "ZURUCK")) { // a sub menu (e.g. the difficulty after "new game"): back
             menu_choose("ZURUCK", 3);
             streak = 0;
             break;
         }
+        // in play, a view too bright or dark for the HUD to be read is no pop-up
+        // (no lines of text): turn away instead of Esc (which opens the pause menu)
+        bool lines = false;
+        for (int i = 0; i < v.n; i++) lines |= strlen(v.text[i].s) >= 15;
+        if (stats.game_secs > 0 && !lines && streak < 6) {
+            streak++;
+            LOGI("bot: unreadable view (brightness %.0f, %d texts): turning", v.brightness, v.n);
+            look(800, 0, 0.4);
+            break;
+        }
         if (++streak >= 3 && (stats.game_secs > 0 || cb_now() - since > 20)) {
             streak = 0;
-                    tap(kVK_Escape);
+            tap(kVK_Escape);
             sleep_s(1);
+        }
+        break;
+    }
+    case ST_LOADING: { // without any text: also a bright wall filling the view in play
+        static double bright_since;
+        if (stats.game_secs <= 0 || v.brightness < 40) {
+            bright_since = 0;
+            break;
+        }
+        if (!bright_since) bright_since = cb_now();
+        if (cb_now() - bright_since > 10) {
+            LOGI("bot: no text on a bright screen for %.0f s: turning", cb_now() - bright_since);
+            bright_since = 0;
+            look(800, 0, 0.4);
+            key_event(kVK_ANSI_S, true), sleep_s(1), key_event(kVK_ANSI_S, false); // a step back
         }
         break;
     }
@@ -697,45 +759,313 @@ static bool start_game(double timeout) {
 
 static void report(void);
 
-// Walk around without fighting: mostly forward with turns, now and then a jump
-// or a crouch. Walking without the picture changing means a wall: turn away.
-static void explore(double secs) {
+// --- navigation --------------------------------------------------------------------------------------------
+// The plan: head for the main objective marker (M), else the nearest secondary
+// one (S): centre it, walk, centre it again; its distance has to shrink. Things
+// in front that can be used (the "E Benutzen" box) are used, each once per spot.
+// When the distance stops shrinking: a detour, the directions around the marker
+// one after another (remembered per spot), then a blind use, a jump and a random
+// turn as the last resort. Every decision is logged ("bot: plan: ...").
+//
+// Success is counted in waypoints: the marker headed for disappears (five reads
+// in a row) after it was read at 6 m or less (twice), or the main objective
+// changes (M5 -> M6, read twice), or an objective text ("... ABGESCHLOSSEN")
+// shows up. Each marker counts once in two minutes.
+
+// The "E Benutzen" box next to the thing in front (anywhere but the HUD's
+// corners); its title ("TÜR") goes to title.
+static bool use_prompt(const struct vision *v, char *title, size_t size) {
+    for (int i = 0; i < v->n; i++) {
+        const struct vision_text *t = &v->text[i];
+        double cx = t->x + t->w / 2, cy = t->y + t->h / 2;
+        if (cx < 0.12 || cx > 0.95 || cy < 0.08 || cy > 0.8) continue;
+        // "E Benulzen": one mistake in a short text (vision_match) is all it allows
+        if (!vision_match(t->s, "E Benutzen") && !vision_match(t->s, "Benutzen")) continue;
+        const struct vision_text *best = NULL; // the title: the closest text above (at the box's left edge)
+        for (int k = 0; k < v->n; k++) {
+            const struct vision_text *u = &v->text[k];
+            double dy = t->y - (u->y + u->h);
+            if (k == i || dy < -0.01 || dy > 0.08 || u->x > t->x + t->w || u->x + u->w < t->x - 0.08) continue;
+            if (!best || u->y > best->y) best = u;
+        }
+        strlcpy(title, best ? best->s : "?", size);
+        return true;
+    }
+    return false;
+}
+
+static struct {
+    double turn;          // look units per screen width (measured as the bot turns; about 5.3 per degree)
+    char target[4];       // marker headed for, "M5"
+    int dist, best, prev; // its last, closest and previous distance read, -1 unknown
+    int close;            // reads in a row at 6 m or less
+    int miss;             // reads in a row without it
+    double seen;          // when it was last read
+    double progress;      // when the distance last shrank
+    char main[4];         // the current main objective (read twice)
+    char pending[4];      // a new main objective, taken when read twice
+    int mbest;            // closest distance to the main objective
+    int scans;            // looks around without a marker
+    int waypoints;
+    double waypoint_at;
+    struct { // recently reached markers: not headed for again
+        char id[4];
+        double t;
+    } reached[16];
+    int nreached;
+    char log[1024]; // waypoints for the report
+    struct {        // spots (target, distance band) and the detours tried there
+        char target[4];
+        int band, tried;
+    } spot[64];
+    int nspot;
+    struct { // used things: title at a spot
+        char title[64], target[4];
+        int dist;
+    } used[64];
+    int nused;
+} nav = {.turn = 550, .dist = -1, .best = -1, .prev = -1, .mbest = -1};
+
+static void waypoint(const char *id, const char *how) {
+    nav.waypoints++;
+    nav.waypoint_at = cb_now();
+    if (id) {
+        int i = nav.nreached < 16 ? nav.nreached++ : (int)(rnd() % 16);
+        strlcpy(nav.reached[i].id, id, sizeof nav.reached[i].id);
+        nav.reached[i].t = cb_now();
+    }
+    LOGI("bot: waypoint reached (%d): %s, %.0f s into the run", nav.waypoints, how, cb_now() - stats.start);
+    char e[160];
+    snprintf(e, sizeof e, "%s%s at %.0f s", nav.log[0] ? "; " : "", how, cb_now() - stats.start);
+    strlcat(nav.log, e, sizeof nav.log);
+}
+
+static bool reached_lately(const char *id) {
+    for (int i = 0; i < nav.nreached; i++)
+        if (!strcmp(nav.reached[i].id, id) && cb_now() - nav.reached[i].t < 120) return true;
+    return false;
+}
+
+static bool nav_used(const char *title) {
+    for (int i = 0; i < nav.nused; i++)
+        if (!strcmp(nav.used[i].title, title) && !strcmp(nav.used[i].target, nav.target) &&
+            abs(nav.used[i].dist - nav.dist) <= 3)
+            return true;
+    return false;
+}
+
+static void nav_use(const char *title) {
+    int i = nav.nused < 64 ? nav.nused++ : (int)(rnd() % 64);
+    strlcpy(nav.used[i].title, title, sizeof nav.used[i].title);
+    strlcpy(nav.used[i].target, nav.target, sizeof nav.used[i].target);
+    nav.used[i].dist = nav.dist;
+    LOGI("bot: plan: use \"%s\" (at %s %d m)", title, nav.target[0] ? nav.target : "-", nav.dist);
+    tap(kVK_ANSI_E);
+    sleep_s(1.5);
+}
+
+// Hold W for secs; true if the picture changed (the bot moved).
+static bool walk(double secs) {
+    struct vision a, b;
+    if (!vision_look(&a, false, 1)) return false;
+    key_event(kVK_ANSI_W, true);
+    sleep_s(secs);
+    key_event(kVK_ANSI_W, false);
+    return vision_look(&b, false, 1) && vision_diff(a.thumb, b.thumb) >= 3.0;
+}
+
+static void turn_deg(double deg) { look(deg * 5.3, 0, 0.4); } // a full turn is about 1900 look units
+
+// Directions to try at a spot, relative to the marker.
+static const int detour_deg[] = {50, -50, 100, -100, 150, -150};
+
+static void detour(void) {
+    int band = nav.best >= 0 ? nav.best / 5 : -1, s;
+    for (s = 0; s < nav.nspot; s++)
+        if (!strcmp(nav.spot[s].target, nav.target) && nav.spot[s].band == band) break;
+    if (s == nav.nspot) {
+        if (s == 64) s = (int)(rnd() % 64);
+        else nav.nspot++;
+        strlcpy(nav.spot[s].target, nav.target, sizeof nav.spot[s].target);
+        nav.spot[s].band = band, nav.spot[s].tried = 0;
+    }
+    int n = (int)(sizeof detour_deg / sizeof detour_deg[0]), heading = 0;
+    for (int i = 0; i < n; i++) {
+        if (nav.spot[s].tried & 1 << i) continue;
+        nav.spot[s].tried |= 1 << i;
+        turn_deg(detour_deg[i] - heading);
+        heading = detour_deg[i];
+        if (walk(1.5)) {
+            LOGI("bot: plan: detour %+d degrees from %s (best %d m): open, taking it", detour_deg[i], nav.target,
+                 nav.best);
+            walk(3.0);
+            return;
+        }
+        LOGI("bot: plan: detour %+d degrees from %s: blocked", detour_deg[i], nav.target);
+    }
+    // everything tried here: last resort, and the spot is open again for later
+    stats.stuck++;
+    nav.spot[s].tried = 0;
+    LOGI("bot: plan: stuck at %s %d m, last resort: use, jump, random turn", nav.target, nav.best);
+    tap(kVK_ANSI_E);
+    sleep_s(1);
+    key_event(kVK_ANSI_W, true);
+    tap(kVK_Space);
+    sleep_s(0.6);
+    key_event(kVK_ANSI_W, false);
+    turn_deg(frand(60, 180) * (rnd() % 2 ? 1 : -1));
+    walk(frand(1.5, 3.0));
+}
+
+// Objective texts: logged once each (to learn what they look like); "completed"
+// counts as a waypoint unless one was counted just before.
+static void objective_text(const struct vision *v) {
+    static char seen[2048];
+    for (int i = 0; i < v->n; i++) {
+        const char *s = v->text[i].s;
+        if (!vision_match(s, "ZIEL") && !vision_match(s, "ABGESCHLOSSEN") && !vision_match(s, "AUFTRAG")) continue;
+        if (!strstr(seen, s) && strlen(seen) + strlen(s) + 2 < sizeof seen) {
+            strlcat(seen, s, sizeof seen), strlcat(seen, "|", sizeof seen);
+            LOGI("bot: objective text \"%s\" at %.2f,%.2f", s, v->text[i].x + v->text[i].w / 2,
+                 v->text[i].y + v->text[i].h / 2);
+        }
+        if (vision_match(s, "ABGESCHLOSSEN") && cb_now() - nav.waypoint_at > 20) {
+            char how[160];
+            snprintf(how, sizeof how, "text \"%s\"", s);
+            waypoint(NULL, how);
+        }
+    }
+}
+
+// Bookkeeping of one look at the game: main objective, target, distances and
+// waypoints. The marker to head for (index into m), NAV_MISSING while the target
+// was not read lately (text recognition misses markers often), NAV_NONE.
+enum { NAV_NONE = -1, NAV_MISSING = -2 };
+static int nav_observe(const struct vision *a, struct marker *m, int nm) {
+    objective_text(a);
+    int cur = -1, main = -1, near = -1;
+    for (int i = 0; i < nm; i++) {
+        if (!strcmp(m[i].id, nav.target)) cur = i;
+        if (m[i].kind == 'M' && (main < 0 || !strcmp(m[i].id, nav.main))) main = i;
+        if (m[i].kind == 'S' && m[i].dist >= 0 && !reached_lately(m[i].id) && (near < 0 || m[i].dist < m[near].dist))
+            near = i;
+    }
+    // the main objective: a new one counts when read twice
+    if (main >= 0 && strcmp(m[main].id, nav.main)) {
+        if (strcmp(m[main].id, nav.pending)) strlcpy(nav.pending, m[main].id, sizeof nav.pending), main = -1;
+        else {
+            if (nav.main[0] && !reached_lately(nav.main)) {
+                char how[64];
+                snprintf(how, sizeof how, "objective %s -> %s", nav.main, m[main].id);
+                waypoint(nav.main, how);
+            }
+            LOGI("bot: plan: main objective %s at %d m", m[main].id, m[main].dist);
+            strlcpy(nav.main, m[main].id, sizeof nav.main);
+            nav.mbest = -1, nav.pending[0] = 0;
+        }
+    } else nav.pending[0] = 0;
+    if (cur < 0 && nav.target[0]) { // gone: reached, or not read lately
+        if (++nav.miss < 5 || (nav.close < 2 && cb_now() - nav.seen < 15)) return NAV_MISSING;
+        if (nav.close >= 2 && !reached_lately(nav.target)) {
+            char how[64];
+            snprintf(how, sizeof how, "%s, last read at %d m", nav.target, nav.dist);
+            waypoint(nav.target, how);
+        } else LOGI("bot: plan: lost %s (last %d m)", nav.target, nav.dist);
+        nav.target[0] = 0;
+    }
+    // the main objective goes before a secondary one
+    int pick = cur >= 0 && (nav.target[0] == 'M' || main < 0) ? cur : main >= 0 ? main : near;
+    if (pick < 0) return NAV_NONE;
+    struct marker *t = &m[pick];
+    if (strcmp(t->id, nav.target)) {
+        LOGI("bot: plan: target %s at %d m (was %s)", t->id, t->dist, nav.target[0] ? nav.target : "none");
+        strlcpy(nav.target, t->id, sizeof nav.target);
+        nav.best = t->kind == 'M' && !strcmp(t->id, nav.main) ? nav.mbest : -1;
+        nav.prev = -1, nav.close = 0, nav.progress = cb_now();
+    }
+    nav.miss = 0, nav.seen = cb_now();
+    nav.dist = t->dist;
+    nav.close = t->dist >= 0 && t->dist <= 6 ? nav.close + 1 : 0;
+    // a distance counts when two reads in a row agree
+    if (t->dist >= 0 && nav.prev >= 0 && abs(t->dist - nav.prev) <= 3 && (nav.best < 0 || t->dist < nav.best)) {
+        if (nav.best < 0 || t->dist < nav.best - 1) nav.progress = cb_now();
+        nav.best = t->dist;
+        if (t->kind == 'M') nav.mbest = t->dist;
+        if (t->kind == 'M' && (stats.best_dist < 0 || t->dist < stats.best_dist)) stats.best_dist = t->dist;
+    }
+    nav.prev = t->dist;
+    return pick;
+}
+
+// Navigate for secs (or until the game is no longer on screen).
+static void navigate(double secs) {
     double end = cb_now() + secs;
+    double turned = 0, mark_x = -1; // last turn and where the marker was before it (calibration)
+    char last[4] = "";
     while (cb_now() < end) {
-        struct vision a, b;
-        bool have = vision_look(&a, true, 1);
+        struct vision a;
+        if (!vision_look(&a, true, 1) || classify(&a) != ST_GAME) break;
+        char title[64];
+        if (use_prompt(&a, title, sizeof title) && !nav_used(title)) {
+            nav_use(title);
+            continue;
+        }
         struct marker m[8];
-        int nm = have ? hud_markers(&a, m, 8) : 0, best = -1;
-        for (int i = 0; i < nm; i++) // the main objective first, else the nearest
-            if (best < 0 || (m[i].kind == 'M') > (m[best].kind == 'M') ||
-                ((m[i].kind == 'M') == (m[best].kind == 'M') && m[i].dist >= 0 &&
-                 (m[best].dist < 0 || m[i].dist < m[best].dist)))
-                best = i;
-        if (best >= 0 && m[best].dist >= 0) {
-            if (m[best].kind == 'M' && (stats.best_dist < 0 || m[best].dist < stats.best_dist))
-                stats.best_dist = m[best].dist;
-            double dx = m[best].x - 0.5; // turn towards it (markers off screen sit at the edges)
-            if (fabs(dx) > 0.06) look(dx * 1600, 0, 0.3);
-        } else if (rnd() % 3 == 0) {
-            look(frand(-1200, 1200), 0, frand(0.3, 0.8));
+        int pick = nav_observe(&a, m, hud_markers(&a, m, 8));
+        if (pick == NAV_MISSING) { // keep the heading for a while
+            if (nav.miss % 2) {
+                sleep_s(0.3);
+                continue;
+            }
+            bool moved = walk(1.5);
+            LOGI("bot: plan: walk on to %s (not read for %.0f s), %s", nav.target, cb_now() - nav.seen,
+                 moved ? "moving" : "blocked");
+            if (!moved) detour(), nav.progress = cb_now();
+            continue;
         }
-        double t = frand(1.5, 3.0);
-        const char *k = rnd() % 8 ? "w" : (rnd() % 2 ? "a" : "d");
-        key_event((unsigned short)key_code(k), true);
-        look(frand(-150, 150), 0, t);
-        key_event((unsigned short)key_code(k), false);
-        if (have && vision_look(&b, false, 1) && vision_diff(a.thumb, b.thumb) < 3.0) {
-            stats.stuck++;
-            LOGI("bot: stuck (picture unchanged), using and turning");
-            tap(kVK_ANSI_E); // doors, ladders (a conversation or terminal is closed as a pop-up)
-            sleep_s(1);
-            tap(kVK_Space);
-            look(frand(0.5, 1.0) * (rnd() % 2 ? 1 : -1) * 2400, 0, 0.6);
-            key_event((unsigned short)key_code(rnd() % 2 ? "a" : "d"), true);
-            sleep_s(frand(0.5, 1.5));
-            release_all();
+        if (pick == NAV_NONE) {
+            if (nav.scans++ < 8) {
+                LOGI("bot: plan: no marker, looking around");
+                turn_deg(45);
+            } else {
+                LOGI("bot: plan: no marker after a full turn, walking");
+                nav.scans = 0;
+                if (!walk(2.0)) turn_deg(frand(90, 180) * (rnd() % 2 ? 1 : -1));
+            }
+            continue;
         }
-        if (rnd() % 100 < 6) tap(kVK_Space), sleep_s(0.4);
+        nav.scans = 0;
+        struct marker *t = &m[pick];
+        if (strcmp(last, nav.target)) strlcpy(last, nav.target, sizeof last), turned = 0, mark_x = -1;
+        // calibration: how far the marker moved on screen for the last turn
+        if (turned && mark_x > 0.2 && mark_x < 0.8 && t->x > 0.2 && t->x < 0.8 && fabs(mark_x - t->x) > 0.05) {
+            double u = turned / (mark_x - t->x);
+            if (u > 200 && u < 3000) nav.turn = nav.turn * 0.7 + u * 0.3;
+        }
+        // markers off screen slide along its edges (x about 0.14 / 0.86): turn that way in steps
+        double dx = t->x - 0.5;
+        turned = fabs(dx) > 0.32 ? (dx > 0 ? 1 : -1) * 45 * 5.3 : fabs(dx) > 0.04 ? dx * nav.turn : 0;
+        mark_x = t->x;
+        if (turned) look(turned, 0, 0.3);
+        if (fabs(dx) > 0.2) {
+            LOGI("bot: plan: turning to %s (%d m), x %.2f (%.0f per screen)", nav.target, t->dist, t->x, nav.turn);
+            continue; // look again before walking
+        }
+        bool moved = walk(1.5);
+        LOGI("bot: plan: walk to %s: %d m (best %d), %s", nav.target, t->dist, nav.best, moved ? "moving" : "blocked");
+        if (!moved || cb_now() - nav.progress > 15) {
+            LOGI("bot: plan: no progress to %s for %.0f s%s: detour", nav.target, cb_now() - nav.progress,
+                 moved ? "" : " (blocked)");
+            // near the marker: what is to be done there may need using (a door, a terminal, a person)
+            if (nav.best >= 0 && nav.best <= 6) {
+                LOGI("bot: plan: at %s, use", nav.target);
+                tap(kVK_ANSI_E);
+                sleep_s(1);
+            }
+            detour();
+            nav.progress = cb_now(); // the detour gets its time to pay off
+            turned = 0, mark_x = -1;
+        }
     }
     release_all();
 }
@@ -753,7 +1083,7 @@ static void play(double minutes) {
             continue;
         }
         double t0 = cb_now();
-        explore(12);
+        navigate(12);
         stats.game_secs += cb_now() - t0;
     }
     release_all();
@@ -766,10 +1096,11 @@ static void report(void) {
     FILE *f = fopen(path, "w");
     char line[2048];
     snprintf(line, sizeof line,
-             "time %.0f s, in game %.0f s, deaths %d, menus %d, dialogs %d, pause menus %d, prompts %d, unknown screens %d, "
-             "stuck %d, lowest health %d, closest to the main objective %d m; seen: %s",
-             cb_now() - stats.start, stats.game_secs, stats.deaths, stats.menus, stats.dialogs, stats.pauses, stats.prompts,
-             stats.unknown, stats.stuck, stats.min_health == 1000 ? -1 : stats.min_health, stats.best_dist, stats.places);
+             "waypoints %d (%s); time %.0f s, in game %.0f s, deaths %d, menus %d, dialogs %d, pause menus %d, "
+             "prompts %d, unknown screens %d, stuck %d, lowest health %d, closest to the main objective %d m; seen: %s",
+             nav.waypoints, nav.log, cb_now() - stats.start, stats.game_secs, stats.deaths, stats.menus, stats.dialogs,
+             stats.pauses, stats.prompts, stats.unknown, stats.stuck, stats.min_health == 1000 ? -1 : stats.min_health,
+             stats.best_dist, stats.places);
     LOGI("bot: report: %s", line);
     if (f) fprintf(f, "%s\n", line), fclose(f);
 }

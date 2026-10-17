@@ -80,7 +80,8 @@ for ((i = 1; i <= RUNS; i++)); do
     fi
     LAST=$(grep "bot: " "$RUN/game.log" 2>/dev/null | tail -1 | sed 's/^.*bot: //')
     FPS=$(grep "fps:" "$RUN/game.log" 2>/dev/null | tail -1 | sed 's/^.*fps: //')
-    LINE="run $i seed $SEED: $RESULT after ${SECS}s (exit $CODE); last bot action: $LAST; $FPS"
+    WAYPOINTS=$(grep -c "bot: waypoint reached" "$RUN/game.log" 2>/dev/null)
+    LINE="run $i seed $SEED: ${WAYPOINTS:-0} waypoints, $RESULT after ${SECS}s (exit $CODE); last bot action: $LAST; $FPS"
     echo "  $LINE"
     echo "$LINE" >>"$OUT/summary.txt"
     restore_saves

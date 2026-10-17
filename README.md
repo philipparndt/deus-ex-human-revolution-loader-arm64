@@ -116,9 +116,11 @@ the presented frames and a hang watchdog. Scripts are plain text, see
 The bot reads the screen: text recognition (Apple's Vision framework, offline) of
 the presented frame tells the intro, main menu, loading screen, game, game over,
 dialogs and pop-ups apart, so `start` gets from launch into the game without
-blind waits and `play MINUTES` keeps playing: it heads for the objective markers,
-turns away from walls, loads the last save after a death and writes a
-`report.txt` per run (time in game, deaths, stuck, lowest health, places seen).
+blind waits and `play MINUTES` keeps playing: it heads for the objective marker,
+uses doors ("E Benutzen"), takes detours when the distance stops shrinking (every
+decision is logged as `bot: plan: ...`), loads the last save after a death and
+writes a `report.txt` per run (time in game, deaths, stuck, lowest health,
+objectives reached, closest distances, places seen).
 `menu "TEXT"` clicks a menu entry by its text.
 
 ```sh
