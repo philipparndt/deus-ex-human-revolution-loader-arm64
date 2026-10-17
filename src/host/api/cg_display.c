@@ -407,8 +407,11 @@ THUNK(CGDisplayRestoreColorSyncSettings) {
 extern bool cb_bot; // carbon_event.m: autoplay moves a virtual cursor
 extern CGPoint cb_bot_mouse;
 
+extern CGPoint cb_mouse_from_game(CGPoint g); // carbon_event.m: letterboxed Metal window
+
 THUNK(CGWarpMouseCursorPosition) {
     CGPoint p = ARGPOINT(0);
+    p = cb_mouse_from_game(p);
     p = CGPointMake(p.x / cb_px, p.y / cb_px);
     LOGT("cg: warp cursor to %g,%g", p.x, p.y);
     if (cb_bot) {
@@ -436,8 +439,11 @@ THUNK(CGDisplayHideCursor) { RET(CGDisplayHideCursor(ARG(0))); }
 THUNK(CGDisplayShowCursor) { RET(CGDisplayShowCursor(ARG(0))); }
 THUNK(CGDisplayMoveCursorToPoint) {
     CGPoint p = ARGPOINT(1);
+    CGRect db = CGDisplayBounds(ARG(0));
+    p = cb_mouse_from_game(CGPointMake(db.origin.x * cb_px + p.x, db.origin.y * cb_px + p.y));
+    p.x -= db.origin.x * cb_px, p.y -= db.origin.y * cb_px;
     if (cb_bot) {
-        CGRect b = CGDisplayBounds(ARG(0));
+        CGRect b = db;
         cb_bot_mouse = CGPointMake(b.origin.x + p.x / cb_px, b.origin.y + p.y / cb_px);
         RET(kCGErrorSuccess);
         return;

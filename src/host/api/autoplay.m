@@ -456,6 +456,38 @@ static void run(char **lines, int n) {
             char file[1024] = "";
             if (got > 3) snprintf(file, sizeof file, "%s/%s", out_dir, c);
             memscan_command(a, got > 2 ? b : "", file);
+        } else if (!strcmp(cmd, "resize")) { // content size in points, top left corner kept
+            double w = atof(a), h = atof(b);
+            cb_on_main(^{
+              NSWindow *win = game_window();
+              if (!win) return;
+              NSRect f = win.frame, cr = [win contentRectForFrameRect:f];
+              cr.origin.y += cr.size.height - h;
+              cr.size = NSMakeSize(w, h);
+              [win setFrame:[win frameRectForContentRect:cr] display:YES];
+              LOGI("bot: window content %gx%g", [win contentRectForFrameRect:win.frame].size.width,
+                   [win contentRectForFrameRect:win.frame].size.height);
+            });
+        } else if (!strcmp(cmd, "fullscreen")) { // the green button
+            cb_on_main(^{
+              NSWindow *win = game_window();
+              LOGI("bot: toggle fullscreen (style %#lx, behavior %#lx)", (unsigned long)win.styleMask,
+                   (unsigned long)win.collectionBehavior);
+              [win toggleFullScreen:nil];
+            });
+        } else if (!strcmp(cmd, "dshot")) { // what the Metal renderer presented, bars included
+            extern uint8_t *mgl_capture_drawable(int *w, int *h, double timeout); // mgl_draw.m
+            int w = 0, h = 0;
+            uint8_t *px = mgl_capture_drawable(&w, &h, 2.0);
+            char path[1024];
+            pthread_mutex_lock(&shot_lock);
+            snprintf(path, sizeof path, "%s/%03d-%s.png", out_dir, shot_no++, got > 1 ? a : "dshot");
+            pthread_mutex_unlock(&shot_lock);
+            if (px) {
+                bool ok = write_png(path, px, w, h, (size_t)w * 4, false);
+                LOGI("bot: drawable shot %s (%dx%d)%s", path, w, h, ok ? "" : " FAILED");
+                free(px);
+            } else LOGE("bot: no drawable (needs DXH_METAL=1)");
         } else if (!strcmp(cmd, "activate")) { // bring the game to the front, as a watching player does
             cb_on_main(^{
               [NSApp activateIgnoringOtherApps:YES];

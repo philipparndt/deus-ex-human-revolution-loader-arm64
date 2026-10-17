@@ -1,0 +1,17 @@
+# Metal renderer: mouse mapping with black bars (main menu hover). In an 800x900
+# window the image fills the middle half: content y 0.635 is image y 0.77
+# ("quit"), content y 0.43 is image y 0.36 ("new game").
+wait 15
+key return
+wait 30
+fullscreen
+wait 5
+resize 800 900
+wait 3
+cursor 0.45 0.635
+wait 2
+dshot expect-quit
+cursor 0.45 0.43
+wait 2
+dshot expect-new-game
+quit

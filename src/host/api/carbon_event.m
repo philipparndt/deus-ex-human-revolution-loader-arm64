@@ -11,6 +11,7 @@
 // The application default forwards events that came from AppKit and were not
 // handled by the guest to [NSApp sendEvent:] so AppKit UI keeps working.
 #import "carbon_internal.h"
+#include <stdatomic.h>
 #include "mainq.h"
 #include "cpu.h"
 
@@ -769,7 +770,46 @@ static float inject_dx, inject_dy;
 
 static NSEventModifierFlags mod_flags(void) { return cb_bot ? cb_bot_flags : [NSEvent modifierFlags]; }
 static NSUInteger mouse_buttons(void) { return cb_bot ? cb_bot_buttons : [NSEvent pressedMouseButtons]; }
-static CGPoint mouse_global(void) { return cb_bot ? cb_bot_mouse : cb_ns_to_global([NSEvent mouseLocation]); }
+// Metal renderer (mgl_draw.m): the image keeps its aspect ratio in a window of
+// any size, with black bars. The game maps mouse positions from the whole content
+// area onto its image, so positions over the game window are reported as if the
+// image filled the content area (and warps go the other way).
+static CBWindow *lb_window;
+static _Atomic double lb_aspect; // image width / height, 0 = no letterboxing
+
+void cb_set_game_window(NSWindow *w) { lb_window = cb_window_for_ns(w); }
+void cb_set_game_aspect(double aspect) { atomic_store(&lb_aspect, aspect); }
+
+// Image rectangle inside the content rectangle c (global coordinates).
+static CGRect lb_image(CGRect c, double aspect) {
+    double w = c.size.width, h = c.size.height;
+    if (w / h > aspect) w = h * aspect;
+    else h = w / aspect;
+    return CGRectMake(c.origin.x + (c.size.width - w) / 2, c.origin.y + (c.size.height - h) / 2, w, h);
+}
+
+// Real position -> position the game expects (and back).
+CGPoint cb_mouse_to_game(CGPoint g) {
+    double a = atomic_load(&lb_aspect);
+    if (!lb_window || a <= 0 || lb_window->disposed) return g;
+    CGRect c = cb_window_content_global(lb_window), i = lb_image(c, a);
+    if (i.size.width < 1 || i.size.height < 1 || !CGRectContainsPoint(c, g)) return g;
+    double x = (g.x - i.origin.x) / i.size.width, y = (g.y - i.origin.y) / i.size.height;
+    x = x < 0 ? 0 : x > 1 ? 1 : x, y = y < 0 ? 0 : y > 1 ? 1 : y; // bars: the image edge
+    return CGPointMake(c.origin.x + x * c.size.width, c.origin.y + y * c.size.height);
+}
+CGPoint cb_mouse_from_game(CGPoint g) {
+    double a = atomic_load(&lb_aspect);
+    if (!lb_window || a <= 0 || lb_window->disposed) return g;
+    CGRect c = cb_window_content_global(lb_window), i = lb_image(c, a);
+    if (c.size.width < 1 || c.size.height < 1 || !CGRectContainsPoint(c, g)) return g;
+    return CGPointMake(i.origin.x + (g.x - c.origin.x) / c.size.width * i.size.width,
+                       i.origin.y + (g.y - c.origin.y) / c.size.height * i.size.height);
+}
+
+static CGPoint mouse_global(void) {
+    return cb_mouse_to_game(cb_bot ? cb_bot_mouse : cb_ns_to_global([NSEvent mouseLocation]));
+}
 
 static bool translate(NSEvent *e);
 static void wake_main(void);
@@ -918,10 +958,10 @@ static void set_key_params(CBEvent *c, NSEvent *e) {
 }
 
 static CGPoint ns_event_global(NSEvent *e) {
-    if (e == injecting) return cb_bot_mouse;
+    if (e == injecting) return cb_mouse_to_game(cb_bot_mouse);
     NSPoint p = [e locationInWindow];
     if ([e window]) p = [[e window] convertPointToScreen:p];
-    return cb_ns_to_global(p);
+    return cb_mouse_to_game(cb_ns_to_global(p));
 }
 
 static void set_mouse_params(CBEvent *c, NSEvent *e) {

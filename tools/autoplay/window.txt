@@ -1,0 +1,26 @@
+# Metal renderer window handling (DXH_METAL=1): resize, fullscreen, letterboxing.
+# dshot captures what was presented (black bars included).
+wait 15
+key return
+wait 20
+key return
+wait 25
+dshot start
+resize 1280 720
+wait 3
+dshot 16x9
+resize 1400 600
+wait 3
+dshot wide
+resize 800 900
+wait 3
+dshot tall
+cursor 0.5 0.5
+wait 1
+fullscreen
+wait 5
+dshot fullscreen
+fullscreen
+wait 5
+dshot windowed
+quit

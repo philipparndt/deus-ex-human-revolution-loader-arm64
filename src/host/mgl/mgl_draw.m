@@ -8,6 +8,8 @@
 #include <OpenGL/gl.h>
 #include <OpenGL/glext.h>
 #include <stdatomic.h>
+#include <objc/runtime.h>
+#import <QuartzCore/QuartzCore.h>
 
 uint64_t mgl_serial = 1;
 
@@ -690,8 +692,8 @@ static NSString *const blit_src =
      "  return t.sample(s, in.uv, level(0)); }\n";
 
 // Draws src (normalized rect x0,y0,x1,y1 in texture coordinates; row 0 =
-// bottom) into dst_rect (pixels x0,y0,x1,y1). flip_dst_rows: dst has row 0 at
-// the top (a drawable).
+// bottom) into dst_rect (pixels x0,y0,x1,y1). flip_dst_rows: dst is a drawable
+// (row 0 at the top); it is cleared to black first (letterbox bars).
 void mgl_blit_quad(struct mgl_ctx *c, id<MTLTexture> src, int src_level, const float src_rect[4], id<MTLTexture> dst,
                    const int dst_rect[4], bool linear, bool flip_dst_rows) {
     static id<MTLLibrary> lib;
@@ -727,7 +729,8 @@ void mgl_blit_quad(struct mgl_ctx *c, id<MTLTexture> src, int src_level, const f
     mgl_end_pass(c);
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
     rp.colorAttachments[0].texture = dst;
-    rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+    rp.colorAttachments[0].loadAction = flip_dst_rows ? MTLLoadActionClear : MTLLoadActionLoad;
+    rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
     id<MTLRenderCommandEncoder> enc = [mgl_cmdbuf(c) renderCommandEncoderWithDescriptor:rp];
     [enc setRenderPipelineState:ps];
@@ -790,17 +793,29 @@ MGL_THUNK(glBlitFramebuffer) {
 void mgl_view_attached(CGLContextObj cgl, NSView *view); // main thread
 struct mgl_ctx *mgl_ctx_for(CGLContextObj g);
 
+// Main thread: the layer covers the view; the drawable has the view's pixel size
+// (the image is scaled into it at present, so the window can have any size).
 static void layer_size(struct mgl_ctx *c, NSView *view) {
     CGFloat scale = view.window ? view.window.backingScaleFactor : 2;
     NSRect b = view.bounds;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES]; // no implicit animation while resizing
     c->layer.frame = b;
     c->layer.contentsScale = scale;
-    c->view_w = (int)(b.size.width * scale), c->view_h = (int)(b.size.height * scale);
-    if (c->view_w > 0 && c->view_h > 0) c->layer.drawableSize = CGSizeMake(c->view_w, c->view_h);
+    [CATransaction commit];
+    int w = (int)(b.size.width * scale), h = (int)(b.size.height * scale);
+    if (w > 0 && h > 0) {
+        c->layer.drawableSize = CGSizeMake(w, h);
+        c->view_w = w, c->view_h = h;
+    }
 }
 
+extern void cb_set_game_window(NSWindow *w); // carbon_event.m: mouse mapping for letterboxing
+extern void cb_set_game_aspect(double aspect);
+
 // NSOpenGLContext -setView: / -update (objc_msg.m): put a CAMetalLayer on the
-// view; the OpenGL surface underneath is never presented.
+// view; the OpenGL surface underneath is never presented. The view follows the
+// window (resizing, fullscreen); the layer follows the view.
 void mgl_view_attached(CGLContextObj cgl, NSView *view) {
     if (!mgl_enabled || !view) return;
     mgl_init();
@@ -821,12 +836,80 @@ void mgl_view_attached(CGLContextObj cgl, NSView *view) {
         l.maximumDrawableCount = 3;
         l.zPosition = 1000;
         l.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+        l.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
         view.wantsLayer = YES;
         [view.layer addSublayer:l];
         c->layer = l;
-        LOGI("mgl: Metal layer on view %p", (__bridge void *)view);
+        view.postsFrameChangedNotifications = YES;
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        __weak NSView *weak_view = view;
+        void (^resized)(NSNotification *) = ^(NSNotification *n) {
+          NSView *v = weak_view;
+          if (v) layer_size(c, v);
+        };
+        [nc addObserverForName:NSViewFrameDidChangeNotification object:view queue:nil usingBlock:resized];
+        [nc addObserverForName:NSWindowDidResizeNotification object:nil queue:nil usingBlock:resized];
+        [nc addObserverForName:NSWindowDidChangeBackingPropertiesNotification object:nil queue:nil usingBlock:resized];
+        LOGI("mgl: Metal layer on %s %p (%gx%g points, window content %gx%g)", object_getClassName(view),
+             (__bridge void *)view, view.bounds.size.width, view.bounds.size.height,
+             view.window.contentView.bounds.size.width, view.window.contentView.bounds.size.height);
     }
+    if (view.window) cb_set_game_window(view.window);
     layer_size(c, view);
+}
+
+// Where the image goes in a drawable of dw x dh: as large as fits, aspect kept,
+// centred (black bars on the remaining sides).
+static void letterbox(int fw, int fh, int dw, int dh, int r[4]) {
+    double s = fmin((double)dw / fw, (double)dh / fh);
+    int w = (int)lround(fw * s), h = (int)lround(fh * s);
+    r[0] = (dw - w) / 2, r[1] = (dh - h) / 2, r[2] = r[0] + w, r[3] = r[1] + h;
+}
+
+// Autoplay (DXH_AUTOPLAY "dshot"): a copy of the next presented drawable, RGBA, top row first.
+static struct dshot {
+    dispatch_semaphore_t done;
+    uint8_t *px;
+    int w, h;
+} *_Atomic dshot_req;
+
+uint8_t *mgl_capture_drawable(int *w, int *h, double timeout) {
+    if (!mgl_enabled) return NULL;
+    struct dshot *r = calloc(1, sizeof *r);
+    r->done = dispatch_semaphore_create(0);
+    struct dshot *none = NULL;
+    if (!atomic_compare_exchange_strong(&dshot_req, &none, r)) {
+        free(r);
+        return NULL;
+    }
+    if (dispatch_semaphore_wait(r->done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * 1e9)))) {
+        struct dshot *mine = r;
+        if (atomic_compare_exchange_strong(&dshot_req, &mine, NULL)) {
+            free(r);
+            return NULL;
+        }
+        dispatch_semaphore_wait(r->done, DISPATCH_TIME_FOREVER);
+    }
+    uint8_t *px = r->px;
+    *w = r->w, *h = r->h;
+    free(r);
+    return px;
+}
+
+static void dshot_capture(struct mgl_ctx *c, id<MTLTexture> t, struct dshot *req) {
+    int w = (int)t.width, h = (int)t.height;
+    id<MTLBuffer> buf = [mgl_dev newBufferWithLength:(NSUInteger)w * h * 4 options:MTLResourceStorageModeShared];
+    id<MTLBlitCommandEncoder> be = [mgl_cmdbuf(c) blitCommandEncoder];
+    [be copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
+               toBuffer:buf destinationOffset:0 destinationBytesPerRow:(NSUInteger)w * 4 destinationBytesPerImage:(NSUInteger)w * h * 4];
+    [be endEncoding];
+    mgl_submit(c, true);
+    uint8_t *px = malloc((size_t)w * h * 4);
+    const uint8_t *s = buf.contents;
+    for (size_t i = 0; i < (size_t)w * h; i++)
+        px[4 * i] = s[4 * i + 2], px[4 * i + 1] = s[4 * i + 1], px[4 * i + 2] = s[4 * i], px[4 * i + 3] = 255;
+    req->px = px, req->w = w, req->h = h;
+    dispatch_semaphore_signal(req->done);
 }
 
 extern void gl_frame_presented(uint64_t flush_ns); // gl_cgl.c: fps statistics, frame counter
@@ -877,8 +960,15 @@ MGL_THUNK(CGLFlushDrawable) {
         }
         if (d) {
             float sr[4] = {0, 0, 1, 1};
-            int dr[4] = {0, 0, (int)d.texture.width, (int)d.texture.height};
+            int fw = (int)c->fb_color.width, fh = (int)c->fb_color.height, dr[4];
+            letterbox(fw, fh, (int)d.texture.width, (int)d.texture.height, dr);
+            cb_set_game_aspect((double)fw / fh);
             mgl_blit_quad(c, c->fb_color, 0, sr, d.texture, dr, true, true);
+            struct dshot *dreq = atomic_exchange(&dshot_req, NULL);
+            if (dreq) {
+                mgl_end_pass(c);
+                dshot_capture(c, d.texture, dreq); // submits; present in a new command buffer
+            }
             [mgl_cmdbuf(c) presentDrawable:d];
         }
         mgl_submit(c, false);

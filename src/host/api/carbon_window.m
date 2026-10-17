@@ -155,6 +155,9 @@ static NSWindowStyleMask style_for(uint32_t wclass, uint32_t attrs) {
     if (attrs & kWindowCollapseBoxAttribute) m |= NSWindowStyleMaskMiniaturizable;
     if (attrs & kWindowResizableAttribute) m |= NSWindowStyleMaskResizable;
     if (wclass == kUtilityWindowClass || wclass == kFloatingWindowClass) m |= NSWindowStyleMaskUtilityWindow;
+    // Metal renderer: the game window behaves like a normal Mac window (resize,
+    // minimise, fullscreen with the green button); the image is scaled to fit
+    if (mgl_enabled && wclass == kDocumentWindowClass) m |= NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable;
     return m;
 }
 
@@ -193,6 +196,10 @@ static CBWindow *window_new(uint32_t wclass, uint32_t attrs, CGRect content_glob
     [nw setReleasedWhenClosed:NO];
     [nw setAcceptsMouseMovedEvents:YES];
     [nw setTabbingMode:NSWindowTabbingModeDisallowed];
+    if (mgl_enabled && wclass == kDocumentWindowClass) {
+        [nw setCollectionBehavior:[nw collectionBehavior] | NSWindowCollectionBehaviorFullScreenPrimary];
+        [nw setContentMinSize:NSMakeSize(320, 180)];
+    }
     CBFlippedView *cv = [[CBFlippedView alloc] initWithFrame:NSMakeRect(0, 0, cr.size.width, cr.size.height)];
     [nw setContentView:cv];
     [cv release];
