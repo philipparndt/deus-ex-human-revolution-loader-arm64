@@ -102,6 +102,19 @@ static uint64_t fr_ticks[SPK_IDS + 2];
 static uint32_t fr_calls[SPK_IDS + 2];
 static uint8_t fr_seen[SPK_IDS + 2];
 static uint32_t fr_touched[SPK_IDS + 2], fr_ntouched;
+// The same for the game's main thread (WinMain): its host calls in the frame
+// (written by that thread, read and reset by the frame thread; diagnostics only).
+static struct spk_thread *_Atomic main_thread;
+static uint64_t mt_ticks[SPK_IDS + 2];
+static uint32_t mt_calls[SPK_IDS + 2];
+static uint8_t mt_seen[SPK_IDS + 2];
+static uint32_t mt_touched[SPK_IDS + 2], mt_ntouched;
+static inline void mt_note(uint32_t id) {
+    if (!mt_seen[id]) {
+        mt_seen[id] = 1;
+        if (mt_ntouched < SPK_IDS) mt_touched[mt_ntouched++] = id;
+    }
+}
 static uint32_t fr_long_id;
 static uint64_t fr_long_ticks;
 static struct spk_thread *fr_long_woke;
@@ -211,6 +224,9 @@ static inline void charge(struct spk_thread *t, uint64_t now) {
             fr_touched[fr_ntouched++] = id;
         }
         fr_ticks[id] += d;
+    } else if (t == atomic_load_explicit(&main_thread, memory_order_relaxed)) {
+        mt_note(id);
+        mt_ticks[id] += d;
     }
 }
 
@@ -252,9 +268,12 @@ void spikes_thunk_enter(uint32_t id, const struct guest_regs *r) {
             atomic_store_explicit(&watched_cond, gread32(r->esp + 4), memory_order_relaxed);
         }
     } else if ((c & CAT_COND_MASK) == CAT_SIGNAL && r) {
+        if (t == atomic_load_explicit(&main_thread, memory_order_relaxed)) mt_note(id), mt_calls[id]++;
         uint32_t w = atomic_load_explicit(&watched_cond, memory_order_relaxed);
         if (w && gread32(r->esp + 4) == w) atomic_store_explicit(&cond_signaller, t, memory_order_relaxed);
     }
+    if (t == atomic_load_explicit(&main_thread, memory_order_relaxed) && (c & CAT_COND_MASK) != CAT_SIGNAL)
+        mt_note(id), mt_calls[id]++;
     push(t, id, (c & CAT_WAIT) ? B_WAIT : B_BUSY, c);
 }
 
@@ -443,6 +462,26 @@ static void report(struct spk_thread *self, uint64_t now, uint64_t frame_ticks, 
     }
     LOGI("%s", a.buf);
 
+    // The game's main thread, when it is not the frame thread.
+    if (atomic_load_explicit(&main_thread, memory_order_relaxed) && atomic_load_explicit(&main_thread, memory_order_relaxed) != self) {
+        uint32_t n = mt_ntouched;
+        static uint32_t ids[SPK_IDS + 2];
+        memcpy(ids, mt_touched, n * sizeof *ids);
+        for (uint32_t i = 0; i < n; i++) // by time, simple selection of the top entries
+            for (uint32_t j = i + 1; j < n; j++)
+                if (mt_ticks[ids[j]] > mt_ticks[ids[i]]) { uint32_t x = ids[i]; ids[i] = ids[j]; ids[j] = x; }
+        a.n = 0;
+        app(&a, "spike:   WinMain calls:");
+        shown = 0;
+        for (uint32_t i = 0; i < n && shown < SPK_TOP_CALLS; i++) {
+            uint32_t id = ids[i];
+            if (id >= SPK_IDS || !mt_ticks[id]) continue;
+            app(&a, "%s %s %.1f ms/%u", shown ? "," : "", short_name(id), mt_ticks[id] * tick_ms, mt_calls[id]);
+            shown++;
+        }
+        LOGI("%s", a.buf);
+    }
+
     // Other threads, busiest (guest + host) first.
     a.n = 0;
     app(&a, "spike:   threads (g guest, b host, w waiting ms):");
@@ -536,6 +575,11 @@ void spikes_frame(void) {
         }
         row->t = x;
         if (slow) thread_label(x, row->name, sizeof row->name);
+        if (!atomic_load_explicit(&main_thread, memory_order_relaxed)) {
+            char nm[64];
+            thread_label(x, nm, sizeof nm);
+            if (!strcmp(nm, "WinMain")) atomic_store_explicit(&main_thread, x, memory_order_relaxed);
+        }
     }
     pthread_mutex_unlock(&all_lock);
 
@@ -553,6 +597,11 @@ void spikes_frame(void) {
         fr_seen[id] = 0;
     }
     fr_ntouched = 0;
+    for (uint32_t i = 0, n = mt_ntouched; i < n; i++) {
+        uint32_t id = mt_touched[i];
+        mt_ticks[id] = 0, mt_calls[id] = 0, mt_seen[id] = 0;
+    }
+    mt_ntouched = 0;
     fr_long_ticks = 0;
     fr_long_woke = NULL;
     for (int ev = 1; ev < NEV; ev++) {
