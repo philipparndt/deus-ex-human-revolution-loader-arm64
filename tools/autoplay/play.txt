@@ -1,17 +1,5 @@
-# Intro -> "Continue" (latest save) -> random play until the run's time limit.
-# launcher skipped by autoplay.sh; Return skips the intro videos
-wait 15
-key return
-wait 35
-key return
-wait 10
-key return
-wait 10
-key return
-# no fixed wait for the save to load: random input during the loading screen is
-# harmless, the first jump answers "press space", and wander's menu recovery
-# picks the first entry ("Continue") if the menu is still up
-repeat 0
-wander 120
-shot wander
-end
+# Into the game from launch (intro, main menu "SPIEL FORTSETZEN", loading),
+# then play until the run's time limit: head for the objective markers, turn
+# away from walls, load the last save after a death (see autoplay.m).
+play 600
+quit

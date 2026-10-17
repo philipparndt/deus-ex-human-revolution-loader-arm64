@@ -25,7 +25,7 @@ ROSETTA_LDFLAGS := -arch x86_64 -Wl,-no_pie -Wl,-pagezero_size,0x1000 -Wl,-image
 	-Wl,-segaddr,__GUEST,0x4000 -Wl,-segprot,__GUEST,rwx,rwx \
 	-framework CoreFoundation -framework Foundation -framework AppKit -framework OpenGL \
 	-framework Carbon -framework IOKit -framework CoreAudio -framework AudioToolbox -framework OpenAL \
-	-framework GameKit -framework StoreKit -framework AVFoundation -framework ScriptingBridge -lffi -framework Metal -framework QuartzCore
+	-framework GameKit -framework StoreKit -framework AVFoundation -framework ScriptingBridge -lffi -framework Metal -framework QuartzCore -framework Vision
 
 GUEST_LIBS := $(ROSETTA_DIR)/guest/libstdc++-i386.a $(ROSETTA_DIR)/guest/libunwind-i386.a \
 	$(ROSETTA_DIR)/guest/libfast-i386.o
@@ -77,7 +77,7 @@ NATIVE_LDFLAGS := -arch arm64 -L$(UNICORN)/lib -lunicorn -Wl,-rpath,$(UNICORN)/l
 	-framework CoreFoundation -framework Foundation -framework AppKit -framework OpenGL \
 	-framework Carbon -framework IOKit -framework CoreAudio -framework AudioToolbox -framework OpenAL \
 	-framework GameKit -framework StoreKit -framework AVFoundation -framework ScriptingBridge -lffi \
-	-framework Metal -framework QuartzCore
+	-framework Metal -framework QuartzCore -framework Vision
 NATIVE_GUEST_LIBS := $(NATIVE_DIR)/guest/libstdc++-i386.a $(NATIVE_DIR)/guest/libunwind-i386.a \
 	$(NATIVE_DIR)/guest/libfast-i386.o
 

@@ -16,16 +16,32 @@
 //   waitframes N [TIMEOUT]       wait until N more frames were presented
 //   repeat N ... end             loop (N = 0: forever)
 //   log TEXT / quit
+// Screen-aware commands (text recognition of the presented frame, Vision):
+//   start [TIMEOUT]              from launch (or any menu) into the game: waits through the
+//                                intro, clicks "SPIEL FORTSETZEN", waits for loading (600 s)
+//   play MINUTES                 start, then play: head for the objective markers, turn away
+//                                from walls, recover from menus, dialogs and death (load the
+//                                last save); writes report.txt (deaths, stuck, health, ...)
+//   waitfor "TEXT[|TEXT]" [S]    wait until one of the texts is on screen (120 s)
+//   menu "TEXT" [S]              click the menu entry / button with this text, verified
+//   state                        log the recognised screen (menu, loading, in game, ...)
+//   ocr / ocrlog SECS            log the text on screen (once / every 2 s)
+//   replay FILE                  play back input recorded with DXH_AUTOPLAY_RECORD
 // Env: DXH_AUTOPLAY_OUT (screenshot dir, default .), DXH_AUTOPLAY_SEED,
 // DXH_AUTOPLAY_HANG (seconds without a frame before exiting with 86, default 120,
-// 0 = off), DXH_AUTOPLAY_SHOTS (seconds between automatic screenshots, 0 = off).
+// 0 = off), DXH_AUTOPLAY_SHOTS (seconds between automatic screenshots, 0 = off),
+// DXH_AUTOPLAY_RECORD=<file> (record the player's input; works without a script).
+// Menus only react while the game is the active application: screen-aware
+// commands bring it to the front.
 #import "carbon_internal.h"
+#include "autoplay_vision.h"
 #include "cpu.h"
 
 #include <IOKit/hid/IOHIDUsageTables.h>
 
 #include <pthread.h>
 #include <stdatomic.h>
+#include <math.h>
 #include <unistd.h>
 
 extern bool cb_bot;
@@ -176,6 +192,20 @@ static void set_cursor(double fx, double fy) {
       if (!cw) return;
       CGRect c = cb_window_content_global(cw);
       cb_bot_mouse = CGPointMake(c.origin.x + fx * c.size.width, c.origin.y + fy * c.size.height);
+    });
+    mouse_event(NSEventTypeMouseMoved, 0, 0, 0);
+}
+
+// Cursor at a fraction of the game's image (what text recognition reports);
+// with the Metal renderer's letterboxing the image need not fill the window.
+CGPoint cb_mouse_from_game(CGPoint g); // carbon_event.m
+static void set_cursor_image(double fx, double fy) {
+    cb_on_main(^{
+      NSWindow *w = game_window();
+      CBWindow *cw = w ? cb_window_for_ns(w) : nil;
+      if (!cw) return;
+      CGRect c = cb_window_content_global(cw);
+      cb_bot_mouse = cb_mouse_from_game(CGPointMake(c.origin.x + fx * c.size.width, c.origin.y + fy * c.size.height));
     });
     mouse_event(NSEventTypeMouseMoved, 0, 0, 0);
 }
@@ -398,6 +428,437 @@ static void *shots_thread(void *arg) {
     return NULL;
 }
 
+// --- screen text ----------------------------------------------------------------------------------------
+
+// Wait until one of the texts (separated by '|') is on screen; the match or NULL.
+static bool wait_text(const char *alts, double timeout, struct vision *v, const struct vision_text **hit) {
+    double end = cb_now() + timeout;
+    do {
+        if (vision_look(v, true, 2)) {
+            char buf[256];
+            strlcpy(buf, alts, sizeof buf);
+            for (char *s = buf, *t; s; s = t) {
+                if ((t = strchr(s, '|'))) *t++ = 0;
+                const struct vision_text *x = vision_find(v, s);
+                if (x) {
+                    if (hit) *hit = x;
+                    return true;
+                }
+            }
+        }
+        sleep_s(0.5);
+    } while (cb_now() < end);
+    return false;
+}
+
+static void click_at(double fx, double fy) {
+    set_cursor_image(fx, fy);
+    sleep_s(0.4); // hover (menus highlight the entry under the cursor)
+    button(false, true), sleep_s(0.1), button(false, false);
+}
+
+// Activate the menu entry or button with this text: click it, check that the
+// screen moved on, try again (Return on the hovered entry as the second way).
+static void activate_app(void) {
+    // menus only react while the game is the active application
+    cb_on_main(^{
+      if (!NSApp.isActive) [NSApp activateIgnoringOtherApps:YES];
+    });
+}
+
+static bool menu_choose(const char *text, double timeout) {
+    struct vision v;
+    activate_app();
+    const struct vision_text *x;
+    for (int attempt = 0; attempt < 4; attempt++) {
+        if (!wait_text(text, attempt ? 5 : timeout, &v, &x)) {
+            if (attempt) return true; // gone after the last attempt: done
+            LOGE("bot: menu: \"%s\" not on screen", text);
+            vision_log(&v, "menu");
+            return false;
+        }
+        double fx = x->x + x->w / 2, fy = x->y + x->h / 2;
+        // menus slide in: click only where the entry stays put
+        for (int i = 0; i < 10; i++) {
+            struct vision v2;
+            const struct vision_text *y;
+            sleep_s(0.3);
+            if (!wait_text(text, 3, &v2, &y)) break;
+            double gx = y->x + y->w / 2, gy = y->y + y->h / 2;
+            bool still = fabs(gx - fx) < 0.01 && fabs(gy - fy) < 0.01;
+            v = v2, fx = gx, fy = gy;
+            x = vision_find(&v, text);
+            if (still || !x) break;
+        }
+        if (!x) continue;
+        LOGI("bot: menu: \"%s\" at %.2f,%.2f (attempt %d)", x->s, fx, fy, attempt + 1);
+        uint8_t before[VISION_THUMB];
+        memcpy(before, v.thumb, sizeof before);
+        if (attempt % 2 == 0) click_at(fx, fy);
+        else set_cursor_image(fx, fy), sleep_s(0.4), key_event(kVK_Return, true), sleep_s(0.1), key_event(kVK_Return, false);
+        sleep_s(2.0);
+        struct vision after;
+        if (vision_look(&after, true, 3) && (!vision_find(&after, text) || vision_diff(before, after.thumb) > 25)) {
+            set_cursor(0.02, 0.98); // off the entries again
+            return true;
+        }
+    }
+    LOGE("bot: menu: \"%s\" did not react", text);
+    return false;
+}
+
+// --- game states ---------------------------------------------------------------------------------------------
+
+enum state { ST_NONE, ST_MENU, ST_LOADING, ST_GAMEOVER, ST_DIALOG, ST_PAUSE, ST_PROMPT, ST_GAME, ST_UNKNOWN };
+static const char *const state_names[] = {"no frame", "main menu", "loading", "game over", "dialog",
+                                          "pause menu", "prompt", "in game", "unknown"};
+
+// Health from the HUD (number at the top left), -1 if not readable.
+static int hud_number(const struct vision_text *t) {
+    int val = 0, digits = 0;
+    const char *p = t->s;
+    while (*p && !(*p >= '0' && *p <= '9')) p++;
+    for (; *p >= '0' && *p <= '9' && digits < 4; p++) val = val * 10 + (*p - '0'), digits++;
+    return digits >= 2 && digits <= 3 ? val : -1;
+}
+
+static int hud_health(const struct vision *v) {
+    for (int i = 0; i < v->n; i++) {
+        const struct vision_text *t = &v->text[i];
+        if (t->x + t->w / 2 > 0.12 || t->y + t->h / 2 > 0.08) continue;
+        int h = hud_number(t);
+        if (h >= 0 && h <= 200) return h;
+    }
+    return -1;
+}
+
+// Objective markers ("M5 83 M", "S2 64 M"): kind letter, number, distance and screen x.
+struct marker {
+    char kind;
+    int dist;
+    double x, y;
+};
+
+static int hud_markers(const struct vision *v, struct marker *out, int max) {
+    int n = 0;
+    for (int i = 0; i < v->n && n < max; i++) {
+        const struct vision_text *t = &v->text[i];
+        const char *p = t->s;
+        while (*p == ' ' || *p == '|') p++;
+        if ((*p != 'M' && *p != 'S') || p[1] < '1' || p[1] > '9') continue;
+        struct marker m = {*p, -1, t->x + t->w / 2, t->y + t->h / 2};
+        // the distance is in the same text or in the next one on the same line
+        const char *q = p + 2;
+        while (*q >= '0' && *q <= '9') q++;
+        int d = -1;
+        if (sscanf(q, " %d", &d) == 1 && d > 0) m.dist = d;
+        for (int k = 0; k < v->n && m.dist < 0; k++) {
+            const struct vision_text *u = &v->text[k];
+            if (k == i || fabs((u->y + u->h / 2) - m.y) > 0.02 || u->x < t->x || u->x - (t->x + t->w) > 0.06) continue;
+            if (sscanf(u->s, " %d", &d) == 1 && d > 0) m.dist = d;
+        }
+        out[n++] = m;
+    }
+    return n;
+}
+
+// The HUD of play: health, ammo or objective markers.
+static bool hud_visible(const struct vision *v) {
+    if (hud_health(v) >= 0) return true;
+    for (int i = 0; i < v->n; i++) {
+        const struct vision_text *t = &v->text[i];
+        if (t->x > 0.9 && t->y > 0.85 && hud_number(t) >= 0) return true; // ammo
+    }
+    struct marker m[4];
+    return hud_markers(v, m, 4) > 0;
+}
+
+static enum state classify(const struct vision *v) {
+    if (!v->ok) return ST_NONE;
+    if (vision_find(v, "LETZTEN SPIELSTAND LADEN") || vision_find(v, "GAME OVER")) return ST_GAMEOVER;
+    if (vision_find(v, "ANNEHMEN") || vision_find(v, "ABBRECHEN")) return ST_DIALOG;
+    if (vision_find(v, "SPIEL FORTSETZEN") || vision_find(v, "NEUES SPIEL")) return ST_MENU;
+    if (vision_find(v, "SUBROUTINE") || vision_find(v, "COMPILING DATA")) return ST_LOADING;
+    if (vision_find(v, "SPIEL SPEICHERN") || vision_find(v, "ZURUCK ZUM SPIEL") || vision_find(v, "FORTSETZEN"))
+        return ST_PAUSE;
+    if (vision_find(v, "TASTE") || vision_find(v, "DRUCKEN SIE") || vision_find(v, "PRESS")) return ST_PROMPT;
+    if (hud_visible(v)) return ST_GAME;
+    if (v->n == 0) return ST_LOADING; // black, fades, movies without text
+    return ST_UNKNOWN;
+}
+
+static struct {
+    double start, in_game_since, game_secs;
+    int deaths, dialogs, pauses, stuck, prompts, unknown, menus;
+    int min_health;
+    int best_dist; // closest distance to the main objective marker (m), -1 = none seen
+    char places[1024]; // objective / place texts seen
+} stats = {.min_health = 1000, .best_dist = -1};
+
+static void note_place(const struct vision *v) {
+    for (int i = 0; i < v->n; i++) {
+        const char *s = v->text[i].s;
+        if (strlen(s) < 6 || strstr(stats.places, s)) continue;
+        bool letters = false;
+        for (const char *p = s; *p; p++) letters |= (*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z');
+        if (!letters || v->text[i].conf < 0.5f) continue;
+        if (strlen(stats.places) + strlen(s) + 3 < sizeof stats.places) {
+            if (stats.places[0]) strlcat(stats.places, ", ", sizeof stats.places);
+            strlcat(stats.places, s, sizeof stats.places);
+        }
+    }
+}
+
+static void tap(unsigned short code) { key_event(code, true), sleep_s(0.1), key_event(code, false); }
+
+// One step towards play from whatever is on screen. Returns the state seen.
+static struct vision last_screen;
+static int streak;    // unknown screens in a row
+static double since;  // since when
+static enum state handle_screen(void) {
+    struct vision v;
+    vision_look(&v, true, 3);
+    last_screen = v;
+    enum state s = classify(&v);
+    if (s != ST_UNKNOWN) streak = 0;
+    static enum state last = ST_NONE;
+    if (s != last) {
+        LOGI("bot: state: %s", state_names[s]);
+        if (s != ST_GAME && s != ST_NONE) vision_log(&v, "screen");
+        last = s;
+    }
+    switch (s) {
+    case ST_MENU:
+        stats.menus++;
+        menu_choose("SPIEL FORTSETZEN", 5);
+        break;
+    case ST_GAMEOVER:
+        stats.deaths++;
+        LOGI("bot: died (%d)", stats.deaths);
+        shot("gameover");
+        menu_choose("LETZTEN SPIELSTAND LADEN", 5);
+        break;
+    case ST_DIALOG:
+        stats.dialogs++;
+        menu_choose("ABBRECHEN", 5);
+        break;
+    case ST_PAUSE:
+        stats.pauses++;
+        activate_app();
+        tap(kVK_Escape); // back to the game
+        sleep_s(1);
+        break;
+    case ST_PROMPT:
+        stats.prompts++;
+        activate_app();
+        tap(kVK_Space);
+        sleep_s(1);
+        break;
+    case ST_UNKNOWN: { // intro texts, pop-ups (tutorial, terminal, conversation): wait; in play close them
+        stats.unknown++;
+        if (streak == 0) since = cb_now();
+        if (vision_find(&v, "ZURUCK")) { // a sub menu (e.g. the difficulty after "new game"): back
+            menu_choose("ZURUCK", 3);
+            streak = 0;
+            break;
+        }
+        if (++streak >= 3 && (stats.game_secs > 0 || cb_now() - since > 20)) {
+            streak = 0;
+            activate_app();
+            tap(kVK_Escape);
+            sleep_s(1);
+        }
+        break;
+    }
+    case ST_GAME: {
+        int h = hud_health(&v);
+        if (h >= 0 && h < stats.min_health) stats.min_health = h;
+        note_place(&v);
+        break;
+    }
+    default: break;
+    }
+    return s;
+}
+
+// From launch (or anywhere) into the game: react to what is on screen only.
+static bool start_game(double timeout) {
+    double end = cb_now() + timeout;
+    set_cursor(0.02, 0.98);
+    int in_game = 0;
+    while (cb_now() < end) {
+        enum state s = handle_screen();
+        in_game = s == ST_GAME ? in_game + 1 : 0;
+        if (in_game >= 2) { // twice in a row: not a frame of the menu fading out
+            LOGI("bot: in game after %.0f s", cb_now() - stats.start);
+            return true;
+        }
+        sleep_s(s == ST_NONE ? 2 : 1);
+    }
+    LOGE("bot: not in game after %.0f s", timeout);
+    return false;
+}
+
+static void report(void);
+
+// Walk around without fighting: mostly forward with turns, now and then a jump
+// or a crouch. Walking without the picture changing means a wall: turn away.
+static void explore(double secs) {
+    double end = cb_now() + secs;
+    while (cb_now() < end) {
+        struct vision a, b;
+        bool have = vision_look(&a, true, 1);
+        struct marker m[8];
+        int nm = have ? hud_markers(&a, m, 8) : 0, best = -1;
+        for (int i = 0; i < nm; i++) // the main objective first, else the nearest
+            if (best < 0 || (m[i].kind == 'M') > (m[best].kind == 'M') ||
+                ((m[i].kind == 'M') == (m[best].kind == 'M') && m[i].dist >= 0 &&
+                 (m[best].dist < 0 || m[i].dist < m[best].dist)))
+                best = i;
+        if (best >= 0 && m[best].dist >= 0) {
+            if (m[best].kind == 'M' && (stats.best_dist < 0 || m[best].dist < stats.best_dist))
+                stats.best_dist = m[best].dist;
+            double dx = m[best].x - 0.5; // turn towards it (markers off screen sit at the edges)
+            if (fabs(dx) > 0.06) look(dx * 1600, 0, 0.3);
+        } else if (rnd() % 3 == 0) {
+            look(frand(-1200, 1200), 0, frand(0.3, 0.8));
+        }
+        double t = frand(1.5, 3.0);
+        const char *k = rnd() % 8 ? "w" : (rnd() % 2 ? "a" : "d");
+        key_event((unsigned short)key_code(k), true);
+        look(frand(-150, 150), 0, t);
+        key_event((unsigned short)key_code(k), false);
+        if (have && vision_look(&b, false, 1) && vision_diff(a.thumb, b.thumb) < 3.0) {
+            stats.stuck++;
+            LOGI("bot: stuck (picture unchanged), turning");
+            tap(kVK_Space);
+            look(frand(0.5, 1.0) * (rnd() % 2 ? 1 : -1) * 2400, 0, 0.6);
+            key_event((unsigned short)key_code(rnd() % 2 ? "a" : "d"), true);
+            sleep_s(frand(0.5, 1.5));
+            release_all();
+        }
+        if (rnd() % 100 < 6) tap(kVK_Space), sleep_s(0.4);
+    }
+    release_all();
+}
+
+static void play(double minutes) {
+    double end = cb_now() + minutes * 60;
+    if (!start_game(600)) {
+        report();
+        return;
+    }
+    while (cb_now() < end) {
+        enum state s = handle_screen();
+        if (s != ST_GAME) {
+            sleep_s(1);
+            continue;
+        }
+        double t0 = cb_now();
+        explore(12);
+        stats.game_secs += cb_now() - t0;
+    }
+    release_all();
+    report();
+}
+
+static void report(void) {
+    char path[1024];
+    snprintf(path, sizeof path, "%s/report.txt", out_dir);
+    FILE *f = fopen(path, "w");
+    char line[2048];
+    snprintf(line, sizeof line,
+             "time %.0f s, in game %.0f s, deaths %d, menus %d, dialogs %d, pause menus %d, prompts %d, unknown screens %d, "
+             "stuck %d, lowest health %d, closest to the main objective %d m; seen: %s",
+             cb_now() - stats.start, stats.game_secs, stats.deaths, stats.menus, stats.dialogs, stats.pauses, stats.prompts,
+             stats.unknown, stats.stuck, stats.min_health == 1000 ? -1 : stats.min_health, stats.best_dist, stats.places);
+    LOGI("bot: report: %s", line);
+    if (f) fprintf(f, "%s\n", line), fclose(f);
+}
+
+// Split a script line into words; "quoted words" stay together.
+static int words(const char *line, char w[][256], int max) {
+    int n = 0;
+    const char *p = line;
+    while (n < max) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        size_t k = 0;
+        if (*p == '"') {
+            for (p++; *p && *p != '"' && k < 255; p++) w[n][k++] = *p;
+            if (*p == '"') p++;
+        } else {
+            while (*p && *p != ' ' && *p != '\t' && k < 255) w[n][k++] = *p++;
+        }
+        w[n++][k] = 0;
+    }
+    return n;
+}
+
+// --- recording and replay of real input -----------------------------------------------------------------
+// DXH_AUTOPLAY_RECORD=<file>: the player's keyboard and mouse input, one event per
+// line with the time since the start: "T key CODE 0|1", "T button left|right 0|1",
+// "T move DX DY". The script command `replay FILE` plays such a file back.
+bool autoplay_recording;
+static FILE *rec_file;
+static double rec_t0;
+
+void autoplay_record_event(NSEvent *e) { // main thread
+    double t = cb_now() - rec_t0;
+    switch (e.type) {
+    case NSEventTypeKeyDown:
+        if (!e.isARepeat) fprintf(rec_file, "%.3f key %u 1\n", t, e.keyCode);
+        break;
+    case NSEventTypeKeyUp: fprintf(rec_file, "%.3f key %u 0\n", t, e.keyCode); break;
+    case NSEventTypeFlagsChanged: {
+        NSEventModifierFlags bit = modifier_bit(e.keyCode) & ~(NSEventModifierFlags)0xffff;
+        if (bit) fprintf(rec_file, "%.3f key %u %d\n", t, e.keyCode, (e.modifierFlags & bit) ? 1 : 0);
+        break;
+    }
+    case NSEventTypeLeftMouseDown:
+    case NSEventTypeLeftMouseUp:
+    case NSEventTypeRightMouseDown:
+    case NSEventTypeRightMouseUp:
+        fprintf(rec_file, "%.3f button %s %d\n", t,
+                e.type == NSEventTypeLeftMouseDown || e.type == NSEventTypeLeftMouseUp ? "left" : "right",
+                e.type == NSEventTypeLeftMouseDown || e.type == NSEventTypeRightMouseDown);
+        break;
+    case NSEventTypeMouseMoved:
+    case NSEventTypeLeftMouseDragged:
+    case NSEventTypeRightMouseDragged:
+        if (e.deltaX || e.deltaY) fprintf(rec_file, "%.3f move %.1f %.1f\n", t, e.deltaX, e.deltaY);
+        break;
+    default: return;
+    }
+    fflush(rec_file);
+}
+
+static void replay(const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        LOGE("bot: replay: cannot read %s", path);
+        return;
+    }
+    char line[256];
+    double t0 = cb_now();
+    int n = 0;
+    while (fgets(line, sizeof line, f)) {
+        double t, x, y;
+        char what[16], arg[16];
+        int v;
+        if (sscanf(line, "%lf %15s", &t, what) != 2) continue;
+        double wait = t - (cb_now() - t0);
+        if (wait > 0) sleep_s(wait);
+        if (!strcmp(what, "key") && sscanf(line, "%*f %*s %15s %d", arg, &v) == 2) key_event((unsigned short)atoi(arg), v);
+        else if (!strcmp(what, "button") && sscanf(line, "%*f %*s %15s %d", arg, &v) == 2) button(!strcmp(arg, "right"), v);
+        else if (!strcmp(what, "move") && sscanf(line, "%*f %*s %lf %lf", &x, &y) == 2) look(x, y, 0);
+        n++;
+    }
+    fclose(f);
+    release_all();
+    LOGI("bot: replay: %d events in %.0f s", n, cb_now() - t0);
+}
+
 // --- script ---------------------------------------------------------------------------------------------------
 
 static void run(char **lines, int n) {
@@ -488,6 +949,37 @@ static void run(char **lines, int n) {
                 LOGI("bot: drawable shot %s (%dx%d)%s", path, w, h, ok ? "" : " FAILED");
                 free(px);
             } else LOGE("bot: no drawable (needs DXH_METAL=1)");
+        } else if (!strcmp(cmd, "waitfor") || !strcmp(cmd, "menu")) { // waitfor/menu "TEXT[|TEXT]" [TIMEOUT]
+            char w[4][256];
+            int nw = words(lines[pc], w, 4);
+            double timeout = nw > 2 ? atof(w[2]) : 120;
+            if (nw < 2) LOGE("bot: %s needs a text", cmd);
+            else if (cmd[0] == 'm') menu_choose(w[1], timeout);
+            else {
+                struct vision v;
+                const struct vision_text *x;
+                if (wait_text(w[1], timeout, &v, &x)) LOGI("bot: waitfor: \"%s\" on screen", x->s);
+                else LOGE("bot: waitfor: \"%s\" not seen within %.0f s", w[1], timeout), vision_log(&v, "waitfor");
+            }
+        } else if (!strcmp(cmd, "replay")) { // replay FILE (from DXH_AUTOPLAY_RECORD)
+            replay(a);
+        } else if (!strcmp(cmd, "start")) { // into the game from wherever the game is
+            start_game(got > 1 ? atof(a) : 600);
+        } else if (!strcmp(cmd, "play")) { // play MINUTES: start, explore, recover; report at the end
+            play(atof(a));
+        } else if (!strcmp(cmd, "state")) {
+            LOGI("bot: state: %s", state_names[handle_screen()]);
+        } else if (!strcmp(cmd, "ocr")) { // log the text on screen
+            struct vision v;
+            if (vision_look(&v, true, 5)) vision_log(&v, "ocr");
+            else LOGE("bot: ocr: no frame");
+        } else if (!strcmp(cmd, "ocrlog")) { // log the text on screen every 2 s for SECS
+            double end = cb_now() + atof(a);
+            while (cb_now() < end) {
+                struct vision v;
+                if (vision_look(&v, true, 2)) vision_log(&v, "ocr");
+                sleep_s(1.5);
+            }
         } else if (!strcmp(cmd, "activate")) { // bring the game to the front, as a watching player does
             cb_on_main(^{
               [NSApp activateIgnoringOtherApps:YES];
@@ -522,11 +1014,18 @@ static void *bot_thread(void *arg) {
 }
 
 void autoplay_start(void) {
+    const char *rec = getenv("DXH_AUTOPLAY_RECORD");
+    if (rec && *rec && (rec_file = fopen(rec, "w"))) {
+        rec_t0 = cb_now();
+        autoplay_recording = true;
+        LOGI("bot: recording input to %s", rec);
+    }
     const char *script = getenv("DXH_AUTOPLAY");
     if (!script || !*script) return;
     cb_bot = true;
     setenv("DXH_NO_MOUSE_GRAB", "1", 1); // the bot must not capture the real cursor
     if (getenv("DXH_AUTOPLAY_OUT")) out_dir = getenv("DXH_AUTOPLAY_OUT");
+    stats.start = cb_now();
     rng = getenv("DXH_AUTOPLAY_SEED") ? strtoull(getenv("DXH_AUTOPLAY_SEED"), NULL, 0) : (uint64_t)time(NULL);
     LOGI("bot: autoplay %s, seed %llu, screenshots in %s", script, (unsigned long long)rng, out_dir);
     int hang = getenv("DXH_AUTOPLAY_HANG") ? atoi(getenv("DXH_AUTOPLAY_HANG")) : 120;

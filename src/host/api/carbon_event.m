@@ -1009,9 +1009,13 @@ static void post_raw(CBEvent *c);
 
 // Translate an AppKit event into Carbon events appended to the queue. Returns
 // false if the event has no Carbon equivalent (the caller passes it to AppKit).
+void autoplay_record_event(NSEvent *e); // autoplay.m (DXH_AUTOPLAY_RECORD)
+extern bool autoplay_recording;
+
 static bool translate(NSEvent *e) {
     NSEventType t = [e type];
     double when = [e timestamp];
+    if (autoplay_recording && !injecting) autoplay_record_event(e);
     CBEvent *c = nil;
     switch (t) {
     case NSEventTypeKeyDown:

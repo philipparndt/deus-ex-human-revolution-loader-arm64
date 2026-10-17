@@ -111,11 +111,23 @@ Native CPU core (`build/arm64-dxcpu`):
 input (the real cursor is never grabbed, real input is ignored), screenshots of
 the presented frames and a hang watchdog. Scripts are plain text, see
 `src/host/api/autoplay.m` for the commands and `tools/autoplay/` for examples
-(`load.txt`: continue the last save, play randomly, quit).
+(`play.txt`: into the game and play until the time limit).
+
+The bot reads the screen: text recognition (Apple's Vision framework, offline) of
+the presented frame tells the intro, main menu, loading screen, game, game over,
+dialogs and pop-ups apart, so `start` gets from launch into the game without
+blind waits and `play MINUTES` keeps playing: it heads for the objective markers,
+turns away from walls, loads the last save after a death and writes a
+`report.txt` per run (time in game, deaths, stuck, lowest health, places seen).
+`menu "TEXT"` clicks a menu entry by its text.
 
 ```sh
-tools/autoplay.sh tools/autoplay/load.txt 10 8 autoplay-out/run1   # 10 runs, 8 min each
+tools/autoplay.sh tools/autoplay/play.txt 10 30 autoplay-out/run1   # 10 runs, 30 min each
 ```
+
+`DXH_AUTOPLAY_RECORD=<file>` records the player's own keyboard and mouse input
+(with or without a bot script); `replay FILE` in a script plays it back, e.g.
+to walk a route to a spot that stutters.
 
 `tools/autoplay.sh` sorts every run into ok / crash / hang / timeout, keeps the
 log and screenshots per run and writes `summary.txt`. It backs up the Steam save
@@ -127,8 +139,8 @@ The launcher is skipped during bot runs.
 `scan` commands search guest memory for game state the way a cheat tool does,
 with the bot doing the moving (`src/host/api/memscan.c`;
 `tools/autoplay/findpos.txt` is a first attempt at the player position).
-Known issue: the main menu sometimes ignores the bot's keys, so a run can stay
-there.
+Menus only react while the game is the active application, so the
+screen-aware commands bring it to the front.
 
 ## Tests
 
