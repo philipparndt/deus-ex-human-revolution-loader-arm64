@@ -10,7 +10,11 @@ CC := clang
 CFLAGS := -std=gnu11 -O1 -g -Wall -Wextra -Wno-unused-parameter -Isrc/host
 # EXCLUDE: space-separated source paths to leave out (e.g. files under construction)
 EXCLUDE ?=
-HOST_SRCS := $(filter-out $(EXCLUDE),$(wildcard src/host/*.c) $(wildcard src/host/api/*.c) $(wildcard src/host/api/*.m))
+HOST_SRCS := $(filter-out $(EXCLUDE),$(wildcard src/host/*.c) $(wildcard src/host/api/*.c) $(wildcard src/host/api/*.m) \
+	$(wildcard src/host/mtl/*.c) $(wildcard src/host/mgl/*.c) $(wildcard src/host/mgl/*.m))
+HOST_HDRS = $(wildcard src/host/*.h) $(wildcard src/host/api/*.h) $(wildcard src/host/mtl/*.h) $(wildcard src/host/mgl/*.h)
+# The Metal renderer is written with ARC.
+OBJC_ARC = $(if $(findstring /mgl/,$@),-fobjc-arc,-fno-objc-arc)
 
 ROSETTA_DIR ?= build/x86_64
 ROSETTA_SRCS := $(filter-out src/host/cpu_unicorn.c src/host/cpu_dxcpu.c,$(HOST_SRCS))
@@ -21,7 +25,7 @@ ROSETTA_LDFLAGS := -arch x86_64 -Wl,-no_pie -Wl,-pagezero_size,0x1000 -Wl,-image
 	-Wl,-segaddr,__GUEST,0x4000 -Wl,-segprot,__GUEST,rwx,rwx \
 	-framework CoreFoundation -framework Foundation -framework AppKit -framework OpenGL \
 	-framework Carbon -framework IOKit -framework CoreAudio -framework AudioToolbox -framework OpenAL \
-	-framework GameKit -framework StoreKit -framework AVFoundation -framework ScriptingBridge -lffi
+	-framework GameKit -framework StoreKit -framework AVFoundation -framework ScriptingBridge -lffi -framework Metal -framework QuartzCore
 
 GUEST_LIBS := $(ROSETTA_DIR)/guest/libstdc++-i386.a $(ROSETTA_DIR)/guest/libunwind-i386.a \
 	$(ROSETTA_DIR)/guest/libfast-i386.o
@@ -72,7 +76,8 @@ NATIVE_FLAGS := -arch arm64 -DCPU_BACKEND_UNICORN -I$(UNICORN)/include
 NATIVE_LDFLAGS := -arch arm64 -L$(UNICORN)/lib -lunicorn -Wl,-rpath,$(UNICORN)/lib \
 	-framework CoreFoundation -framework Foundation -framework AppKit -framework OpenGL \
 	-framework Carbon -framework IOKit -framework CoreAudio -framework AudioToolbox -framework OpenAL \
-	-framework GameKit -framework StoreKit -framework AVFoundation -framework ScriptingBridge -lffi
+	-framework GameKit -framework StoreKit -framework AVFoundation -framework ScriptingBridge -lffi \
+	-framework Metal -framework QuartzCore
 NATIVE_GUEST_LIBS := $(NATIVE_DIR)/guest/libstdc++-i386.a $(NATIVE_DIR)/guest/libunwind-i386.a \
 	$(NATIVE_DIR)/guest/libfast-i386.o
 
@@ -113,13 +118,13 @@ $(DXCPU_LIB): $(wildcard src/cpu/src/*.rs) src/cpu/Cargo.toml
 $(DXCPU_DIR)/dxhost: $(DXCPU_OBJS) $(DXCPU_LIB)
 	$(CC) $(filter-out -lunicorn -Wl$(comma)-rpath$(comma)$(UNICORN)/lib -L$(UNICORN)/lib,$(NATIVE_LDFLAGS)) $^ -o $@
 
-$(DXCPU_DIR)/%.c.o: src/%.c $(wildcard src/host/*.h) $(wildcard src/host/api/*.h)
+$(DXCPU_DIR)/%.c.o: src/%.c $(HOST_HDRS)
 	@mkdir -p $(dir $@)
 	$(CC) $(DXCPU_FLAGS) $(CFLAGS) -c $< -o $@
 
-$(DXCPU_DIR)/%.m.o: src/%.m $(wildcard src/host/*.h) $(wildcard src/host/api/*.h)
+$(DXCPU_DIR)/%.m.o: src/%.m $(HOST_HDRS)
 	@mkdir -p $(dir $@)
-	$(CC) $(DXCPU_FLAGS) $(CFLAGS) -fno-objc-arc -Wno-deprecated-declarations -c $< -o $@
+	$(CC) $(DXCPU_FLAGS) $(CFLAGS) $(OBJC_ARC) -Wno-deprecated-declarations -c $< -o $@
 
 $(DXCPU_DIR)/guest/%.a: src/guest/libstdcxx/build/%.a
 	@mkdir -p $(dir $@)
@@ -141,6 +146,10 @@ STEAM ?= offline
 run: native-dxcpu
 	DXH_STEAM=$(STEAM) DXH_RENDER_SCALE=$(RENDER_SCALE) $(DXCPU_DIR)/dxhost "$(HR_APP)"
 
+# Metal renderer (docs/METAL.md, in development); render scale is not supported there yet
+run-metal: native-dxcpu
+	DXH_METAL=1 DXH_STEAM=$(STEAM) $(DXCPU_DIR)/dxhost "$(HR_APP)"
+
 run-rosetta: $(ROSETTA_DIR)/dxhost
 	$(ROSETTA_DIR)/dxhost "$(HR_APP)"
 
@@ -158,4 +167,4 @@ build/tools/arb2msl-test: tools/arb2msl/compile_test.m src/host/mtl/arb2msl.c sr
 clean:
 	rm -rf build
 
-.PHONY: all native native-dxcpu run run-rosetta clean arb2msl-tools
+.PHONY: all native native-dxcpu run run-metal run-rosetta clean arb2msl-tools

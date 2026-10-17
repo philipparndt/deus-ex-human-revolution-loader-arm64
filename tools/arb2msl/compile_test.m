@@ -30,12 +30,16 @@ int main(int argc, char **argv) {
         if (argc < 2) { fprintf(stderr, "usage: %s <dir> [-j] [-dump outdir] [-archive file]\n", argv[0]); return 2; }
         const char *dir = argv[1], *dump = NULL, *archive_path = NULL;
         bool parallel = false;
+        bool fast = false, size_opt = false, libonly = false;
         uint32_t salt = 0; // nonzero: unique source text, defeats Metal's shader cache
         for (int i = 2; i < argc; i++) {
             if (!strcmp(argv[i], "-j")) parallel = true;
             else if (!strcmp(argv[i], "-dump") && i + 1 < argc) dump = argv[++i];
             else if (!strcmp(argv[i], "-archive") && i + 1 < argc) archive_path = argv[++i];
             else if (!strcmp(argv[i], "-salt")) salt = arc4random();
+            else if (!strcmp(argv[i], "-fast")) fast = true;
+            else if (!strcmp(argv[i], "-size")) size_opt = true;
+            else if (!strcmp(argv[i], "-libonly")) libonly = true;
         }
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         printf("device: %s\n", dev.name.UTF8String);
@@ -64,7 +68,8 @@ int main(int argc, char **argv) {
         struct result *res = calloc(n, sizeof *res);
         MTLCompileOptions *opts = [MTLCompileOptions new];
         opts.languageVersion = MTLLanguageVersion2_4;
-        opts.mathMode = MTLMathModeSafe;
+        opts.mathMode = fast ? MTLMathModeFast : MTLMathModeSafe;
+        if (size_opt) opts.optimizationLevel = MTLLibraryOptimizationLevelSize;
 
         double t0 = now_ms();
         void (^one)(size_t) = ^(size_t i) {
@@ -90,6 +95,7 @@ int main(int argc, char **argv) {
                 free(msl);
                 if (!lib) { snprintf(r->err, sizeof r->err, "compile: %s", ce.localizedDescription.UTF8String); return; }
                 r->ok_compile = 1;
+                if (libonly) { r->ok_pipeline = 1; return; }
                 MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
                 pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
                 pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;

@@ -11,7 +11,10 @@
 //   vertex:   [[attribute(n)]] = vertex.attrib[n], buffer(20) = program.local,
 //             buffer(21) = program.env
 //   fragment: buffer(0) = program.local, buffer(1) = program.env,
+//             buffer(2) = float4 { alpha test reference, 0, 0, 0 },
 //             texture(n) / sampler(n) = texture[n]
+//   function constant 0 (int): alpha test function (GL_NEVER..GL_ALWAYS - 0x200;
+//             7 = always passes)
 //   varyings: [[user(tN)]] = texcoord[N], [[user(c0)]] / [[user(c1)]] = colors;
 //             a vertex function always outputs all ten
 #pragma once
@@ -27,6 +30,7 @@ struct arb_info {
     uint32_t attribs;           // vertex.attrib[n] read (vertex)
     uint32_t varyings_in;       // bit n = texcoord[n], bit 8/9 = color primary/secondary (fragment)
     int locals;                 // highest program.local index used + 1
+    int envs;                   // highest program.env index used + 1
 };
 
 // Returns malloc'd MSL source, or NULL with a message in err.

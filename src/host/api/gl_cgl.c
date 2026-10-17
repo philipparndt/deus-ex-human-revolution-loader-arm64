@@ -399,17 +399,27 @@ uint8_t *gl_capture_frame(int *w, int *h, double timeout) {
     return px;
 }
 
+// Shared with the Metal renderer's present (mgl_draw.m).
+struct glshot *gl_shot_take(void) { return atomic_exchange(&shot_req, NULL); }
+void gl_shot_done(struct glshot *r, int w, int h, uint8_t *px) {
+    r->px = px, r->w = w, r->h = h;
+    dispatch_semaphore_signal(r->done);
+}
+void gl_frame_presented(uint64_t flush_ns) {
+    atomic_fetch_add(&gl_frames, 1);
+    fps_frame(flush_ns);
+    if (spikes_on) spikes_frame();
+}
+
 THUNK(CGLFlushDrawable) {
-    struct glshot *req = atomic_exchange(&shot_req, NULL);
+    struct glshot *req = gl_shot_take();
     if (req) {
         shot_capture(CTX(0), req);
         dispatch_semaphore_signal(req->done);
     }
-    atomic_fetch_add(&gl_frames, 1);
     uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     CGLError e = CGLFlushDrawable(CTX(0));
-    fps_frame(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0);
-    if (spikes_on) spikes_frame();
+    gl_frame_presented(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0);
     RET(e);
 }
 THUNK(CGLClearDrawable) { RET(CGLClearDrawable(CTX(0))); }

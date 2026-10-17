@@ -1,0 +1,941 @@
+// Metal renderer: command stream, render passes, draws, clears, blits and present.
+#include "mgl.h"
+
+#include "gmem.h"
+#include "spikes.h"
+
+#include <AppKit/AppKit.h>
+#include <OpenGL/gl.h>
+#include <OpenGL/glext.h>
+#include <stdatomic.h>
+
+uint64_t mgl_serial = 1;
+
+// DXH_METAL_STATS: counters, logged once per second from the present.
+static struct {
+    unsigned draws, skip_ff, skip_prog, skip_target, skip_pipe, skip_vtx, skip_scissor, passes, clears, presents, no_drawable;
+} mst;
+#define STAT(x) (mst.x++)
+_Atomic uint64_t mgl_completed;
+static dispatch_semaphore_t inflight;
+
+// --- command buffers -------------------------------------------------------------------------
+id<MTLCommandBuffer> mgl_cmdbuf(struct mgl_ctx *c) {
+    if (!c->cb) {
+        if (!inflight) inflight = dispatch_semaphore_create(3);
+        dispatch_semaphore_wait(inflight, DISPATCH_TIME_FOREVER);
+        c->cb = [mgl_queue commandBuffer];
+        uint64_t serial = mgl_serial;
+        [c->cb addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+          uint64_t cur = atomic_load(&mgl_completed);
+          while (cur < serial && !atomic_compare_exchange_weak(&mgl_completed, &cur, serial)) {}
+          if (cb.error) LOGE("mgl: command buffer %llu failed: %s", serial, cb.error.localizedDescription.UTF8String);
+          dispatch_semaphore_signal(inflight);
+        }];
+    }
+    return c->cb;
+}
+
+void mgl_end_pass(struct mgl_ctx *c) {
+    if (c->enc) {
+        [c->enc endEncoding];
+        c->enc = nil;
+        c->enc_pipe = nil;
+        c->enc_ds = nil;
+    }
+}
+
+void mgl_submit(struct mgl_ctx *c, bool wait) {
+    mgl_end_pass(c);
+    if (!c->cb) return;
+    id<MTLCommandBuffer> cb = c->cb;
+    c->cb = nil;
+    [cb commit];
+    mgl_serial++;
+    if (wait) [cb waitUntilCompleted];
+}
+
+// --- default framebuffer ---------------------------------------------------------------------
+void mgl_ensure_default_fb(struct mgl_ctx *c) {
+    int w = c->backing_w > 0 ? c->backing_w : c->view_w, h = c->backing_h > 0 ? c->backing_h : c->view_h;
+    if (w <= 0 || h <= 0) w = 1920, h = 1080;
+    if (c->fb_color && (int)c->fb_color.width == w && (int)c->fb_color.height == h) return;
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                  width:w height:h mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    td.storageMode = MTLStorageModePrivate;
+    c->fb_color = [mgl_dev newTextureWithDescriptor:td];
+    td.pixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+    c->fb_depth = [mgl_dev newTextureWithDescriptor:td];
+    LOGI("mgl: default framebuffer %dx%d", w, h);
+}
+
+// --- render passes ---------------------------------------------------------------------------
+static bool same_target(const struct mgl_target *a, const struct mgl_target *b) { return !memcmp(a, b, sizeof *a); }
+
+static void begin_pass(struct mgl_ctx *c, const struct mgl_target *t) {
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    bool clear = c->pending_clear.on && same_target(&c->pending_clear.target, t);
+    GLbitfield mask = clear ? c->pending_clear.mask : 0;
+    for (int i = 0; i < MGL_COLOR_ATTS; i++) {
+        if (!t->color[i]) continue;
+        MTLRenderPassColorAttachmentDescriptor *a = rp.colorAttachments[i];
+        a.texture = t->color[i];
+        a.level = t->color_level[i];
+        if (t->color[i].textureType == MTLTextureType3D) a.depthPlane = t->color_layer[i];
+        else a.slice = t->color_layer[i];
+        a.loadAction = mask & GL_COLOR_BUFFER_BIT ? MTLLoadActionClear : MTLLoadActionLoad;
+        a.clearColor = MTLClearColorMake(c->pending_clear.color[0], c->pending_clear.color[1], c->pending_clear.color[2],
+                                         c->pending_clear.color[3]);
+        a.storeAction = MTLStoreActionStore;
+    }
+    if (t->depth) {
+        rp.depthAttachment.texture = t->depth;
+        rp.depthAttachment.level = t->depth_level;
+        rp.depthAttachment.slice = t->depth_layer;
+        rp.depthAttachment.loadAction = mask & GL_DEPTH_BUFFER_BIT ? MTLLoadActionClear : MTLLoadActionLoad;
+        rp.depthAttachment.clearDepth = c->pending_clear.depth;
+        rp.depthAttachment.storeAction = MTLStoreActionStore;
+    }
+    if (t->stencil) {
+        rp.stencilAttachment.texture = t->stencil;
+        rp.stencilAttachment.loadAction = mask & GL_STENCIL_BUFFER_BIT ? MTLLoadActionClear : MTLLoadActionLoad;
+        rp.stencilAttachment.clearStencil = c->pending_clear.stencil;
+        rp.stencilAttachment.storeAction = MTLStoreActionStore;
+    }
+    if (!t->color[0] && !t->depth && !t->stencil) {
+        // no attachments: Metal needs a size
+        rp.renderTargetWidth = t->w, rp.renderTargetHeight = t->h, rp.defaultRasterSampleCount = 1;
+    }
+    if (clear) c->pending_clear.on = false;
+    STAT(passes);
+    c->enc = [mgl_cmdbuf(c) renderCommandEncoderWithDescriptor:rp];
+    c->cur = *t;
+    c->enc_drawn = false;
+    c->enc_pipe = nil;
+    c->enc_ds = nil;
+}
+
+// Encoder for the current draw framebuffer; NULL if it has no attachments.
+static id<MTLRenderCommandEncoder> pass_for_draw(struct mgl_ctx *c) {
+    struct mgl_target t;
+    if (!mgl_fbo_target(c, c->draw_fbo, true, &t)) return nil;
+    if (c->enc && same_target(&t, &c->cur) && !c->pending_clear.on) return c->enc;
+    mgl_end_pass(c);
+    begin_pass(c, &t);
+    return c->enc;
+}
+
+// --- clears ----------------------------------------------------------------------------------
+MGL_THUNK(glClear) {
+    struct mgl_ctx *c = mgl_cur();
+    GLbitfield mask = ARG(0);
+    STAT(clears);
+    struct mgl_target t;
+    if (!mgl_fbo_target(c, c->draw_fbo, true, &t)) return;
+    bool partial = (c->scissor_test && (c->scissor[0] > 0 || c->scissor[1] > 0 || c->scissor[0] + c->scissor[2] < t.w ||
+                                        c->scissor[1] + c->scissor[3] < t.h)) ||
+                   ((mask & GL_COLOR_BUFFER_BIT) && c->color_mask[0] != MTLColorWriteMaskAll) ||
+                   ((mask & GL_DEPTH_BUFFER_BIT) && !c->depth_mask);
+    if (partial) {
+        static int warned;
+        if (warned++ < 8)
+            LOGE("mgl: partial glClear(%#x) (scissor %d,%d %dx%d of %dx%d, color mask %#x) done as a full clear", mask,
+                 c->scissor[0], c->scissor[1], c->scissor[2], c->scissor[3], t.w, t.h, c->color_mask[0]);
+    }
+    // merge with a clear that is still waiting for the same target
+    if (c->pending_clear.on && same_target(&c->pending_clear.target, &t)) {
+        c->pending_clear.mask |= mask;
+    } else {
+        if (c->pending_clear.on) pass_for_draw(c); // flush the other target's clear (rare)
+        c->pending_clear.on = true;
+        c->pending_clear.target = t;
+        c->pending_clear.mask = mask;
+    }
+    if (mask & GL_COLOR_BUFFER_BIT) memcpy(c->pending_clear.color, c->clear_color, sizeof c->clear_color);
+    if (mask & GL_DEPTH_BUFFER_BIT) c->pending_clear.depth = c->clear_depth;
+    if (mask & GL_STENCIL_BUFFER_BIT) c->pending_clear.stencil = c->clear_stencil;
+    // an open pass on this target ends here, the clear starts the next one
+    if (c->enc && same_target(&c->cur, &t)) mgl_end_pass(c);
+}
+
+// --- pipelines -------------------------------------------------------------------------------
+struct vtx_layout {
+    uint8_t fmt[MGL_ATTRIBS];      // MTLVertexFormat, 0 = attribute not fed
+    uint16_t stride[MGL_ATTRIBS];
+    uint8_t step[MGL_ATTRIBS];     // MTLVertexStepFunction
+    uint32_t rate[MGL_ATTRIBS];
+};
+
+struct pipe_key {
+    uint32_t vp, fp;               // program serials
+    uint16_t color_pf[MGL_COLOR_ATTS];
+    uint16_t depth_pf, stencil_pf;
+    uint8_t samples, alpha_func, alpha_to_coverage, blend;
+    uint8_t mask[MGL_COLOR_ATTS];
+    uint16_t bsrc_rgb, bdst_rgb, bsrc_a, bdst_a, beq_rgb, beq_a;
+    struct vtx_layout vl;
+};
+
+#define PIPE_SLOTS 16384
+static struct pipe_slot {
+    struct pipe_key key;
+    __strong id<MTLRenderPipelineState> ps;
+    bool used;
+} *pipes;
+
+static uint64_t key_hash(const void *p, size_t n) {
+    const uint8_t *b = p;
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < n; i++) h = (h ^ b[i]) * 1099511628211ull;
+    return h;
+}
+
+static MTLBlendFactor blend_factor(GLenum f) {
+    switch (f) {
+    case GL_ZERO: return MTLBlendFactorZero;
+    case GL_ONE: return MTLBlendFactorOne;
+    case GL_SRC_COLOR: return MTLBlendFactorSourceColor;
+    case GL_ONE_MINUS_SRC_COLOR: return MTLBlendFactorOneMinusSourceColor;
+    case GL_SRC_ALPHA: return MTLBlendFactorSourceAlpha;
+    case GL_ONE_MINUS_SRC_ALPHA: return MTLBlendFactorOneMinusSourceAlpha;
+    case GL_DST_ALPHA: return MTLBlendFactorDestinationAlpha;
+    case GL_ONE_MINUS_DST_ALPHA: return MTLBlendFactorOneMinusDestinationAlpha;
+    case GL_DST_COLOR: return MTLBlendFactorDestinationColor;
+    case GL_ONE_MINUS_DST_COLOR: return MTLBlendFactorOneMinusDestinationColor;
+    case GL_SRC_ALPHA_SATURATE: return MTLBlendFactorSourceAlphaSaturated;
+    case GL_CONSTANT_COLOR: return MTLBlendFactorBlendColor;
+    case GL_ONE_MINUS_CONSTANT_COLOR: return MTLBlendFactorOneMinusBlendColor;
+    case GL_CONSTANT_ALPHA: return MTLBlendFactorBlendAlpha;
+    case GL_ONE_MINUS_CONSTANT_ALPHA: return MTLBlendFactorOneMinusBlendAlpha;
+    default: return MTLBlendFactorOne;
+    }
+}
+static MTLBlendOperation blend_op(GLenum e) {
+    switch (e) {
+    case GL_FUNC_SUBTRACT: return MTLBlendOperationSubtract;
+    case GL_FUNC_REVERSE_SUBTRACT: return MTLBlendOperationReverseSubtract;
+    case GL_MIN: return MTLBlendOperationMin;
+    case GL_MAX: return MTLBlendOperationMax;
+    default: return MTLBlendOperationAdd;
+    }
+}
+
+static id<MTLFunction> fragment_fn(struct mgl_shader *p, int alpha_func) {
+    if (!p->fn[alpha_func]) {
+        MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+        int v = alpha_func;
+        [cv setConstantValue:&v type:MTLDataTypeInt atIndex:0];
+        NSError *e = nil;
+        p->fn[alpha_func] = [p->lib newFunctionWithName:@"dx_fp" constantValues:cv error:&e];
+        if (!p->fn[alpha_func]) LOGE("mgl: shader %u: %s", p->serial, e.localizedDescription.UTF8String);
+    }
+    return p->fn[alpha_func];
+}
+
+static id<MTLRenderPipelineState> pipeline(struct mgl_ctx *c, struct mgl_shader *vp, struct mgl_shader *fp,
+                                           const struct pipe_key *k) {
+    if (!pipes) pipes = (struct pipe_slot *)calloc(PIPE_SLOTS, sizeof *pipes);
+    uint64_t h = key_hash(k, sizeof *k);
+    for (uint32_t i = 0; i < PIPE_SLOTS; i++) {
+        struct pipe_slot *s = &pipes[(h + i) & (PIPE_SLOTS - 1)];
+        if (!s->used) {
+            MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+            if (!vp->fn[0]) vp->fn[0] = [vp->lib newFunctionWithName:@"dx_vp"];
+            pd.vertexFunction = vp->fn[0];
+            pd.fragmentFunction = fragment_fn(fp, k->alpha_func);
+            if (!pd.vertexFunction || !pd.fragmentFunction) return nil;
+            MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
+            for (int a = 0; a < MGL_ATTRIBS; a++) {
+                if (!k->vl.fmt[a]) continue;
+                vd.attributes[a].format = (MTLVertexFormat)k->vl.fmt[a];
+                vd.attributes[a].offset = 0;
+                vd.attributes[a].bufferIndex = a;
+                vd.layouts[a].stride = k->vl.stride[a];
+                vd.layouts[a].stepFunction = (MTLVertexStepFunction)k->vl.step[a];
+                vd.layouts[a].stepRate = k->vl.step[a] == MTLVertexStepFunctionConstant ? 0 : k->vl.rate[a];
+            }
+            pd.vertexDescriptor = vd;
+            for (int i2 = 0; i2 < MGL_COLOR_ATTS; i2++) {
+                MTLRenderPipelineColorAttachmentDescriptor *a = pd.colorAttachments[i2];
+                a.pixelFormat = (MTLPixelFormat)k->color_pf[i2];
+                if (!k->color_pf[i2]) continue;
+                // the programs write color 0 only
+                a.writeMask = i2 == 0 ? k->mask[i2] : MTLColorWriteMaskNone;
+                a.blendingEnabled = k->blend;
+                a.sourceRGBBlendFactor = blend_factor(k->bsrc_rgb);
+                a.destinationRGBBlendFactor = blend_factor(k->bdst_rgb);
+                a.sourceAlphaBlendFactor = blend_factor(k->bsrc_a);
+                a.destinationAlphaBlendFactor = blend_factor(k->bdst_a);
+                a.rgbBlendOperation = blend_op(k->beq_rgb);
+                a.alphaBlendOperation = blend_op(k->beq_a);
+            }
+            pd.depthAttachmentPixelFormat = (MTLPixelFormat)k->depth_pf;
+            pd.stencilAttachmentPixelFormat = (MTLPixelFormat)k->stencil_pf;
+            pd.rasterSampleCount = k->samples;
+            pd.alphaToCoverageEnabled = k->alpha_to_coverage;
+            NSError *e = nil;
+            id<MTLRenderPipelineState> ps = [mgl_dev newRenderPipelineStateWithDescriptor:pd error:&e];
+            if (!ps) {
+                LOGE("mgl: pipeline (shaders %u, %u): %s", vp->serial, fp->serial, e.localizedDescription.UTF8String);
+                return nil;
+            }
+            s->key = *k;
+            s->ps = ps;
+            s->used = true;
+            return ps;
+        }
+        if (!memcmp(&s->key, k, sizeof *k)) return s->ps;
+    }
+    LOGE("mgl: pipeline cache full");
+    return nil;
+}
+
+// --- depth/stencil state -------------------------------------------------------------------------
+static MTLStencilOperation stencil_op(GLenum o) {
+    switch (o) {
+    case GL_ZERO: return MTLStencilOperationZero;
+    case GL_REPLACE: return MTLStencilOperationReplace;
+    case GL_INCR: return MTLStencilOperationIncrementClamp;
+    case GL_DECR: return MTLStencilOperationDecrementClamp;
+    case GL_INVERT: return MTLStencilOperationInvert;
+    case GL_INCR_WRAP: return MTLStencilOperationIncrementWrap;
+    case GL_DECR_WRAP: return MTLStencilOperationDecrementWrap;
+    default: return MTLStencilOperationKeep;
+    }
+}
+
+struct ds_key {
+    uint8_t depth_on, depth_func, depth_write, stencil_on;
+    uint8_t sfunc[2], sfail[2], szfail[2], szpass[2];
+    uint8_t vmask[2], wmask[2];
+};
+static NSMutableDictionary<NSData *, id<MTLDepthStencilState>> *ds_cache;
+
+static id<MTLDepthStencilState> depth_stencil(struct mgl_ctx *c, bool has_depth, bool has_stencil) {
+    struct ds_key k = {0};
+    k.depth_on = c->depth_test && has_depth;
+    k.depth_func = k.depth_on ? (uint8_t)(c->depth_func - GL_NEVER) : MTLCompareFunctionAlways;
+    k.depth_write = k.depth_on && c->depth_mask;
+    k.stencil_on = c->stencil_test && has_stencil;
+    if (k.stencil_on)
+        for (int f = 0; f < 2; f++) {
+            k.sfunc[f] = (uint8_t)(c->stencil_func[f] - GL_NEVER);
+            k.sfail[f] = stencil_op(c->stencil_fail[f]);
+            k.szfail[f] = stencil_op(c->stencil_zfail[f]);
+            k.szpass[f] = stencil_op(c->stencil_zpass[f]);
+            k.vmask[f] = (uint8_t)c->stencil_vmask[f];
+            k.wmask[f] = (uint8_t)c->stencil_wmask[f];
+        }
+    NSData *key = [NSData dataWithBytes:&k length:sizeof k];
+    if (!ds_cache) ds_cache = [NSMutableDictionary new];
+    id<MTLDepthStencilState> s = ds_cache[key];
+    if (s) return s;
+    MTLDepthStencilDescriptor *d = [MTLDepthStencilDescriptor new];
+    d.depthCompareFunction = (MTLCompareFunction)k.depth_func;
+    d.depthWriteEnabled = k.depth_write;
+    if (k.stencil_on) {
+        MTLStencilDescriptor *sd[2] = {[MTLStencilDescriptor new], [MTLStencilDescriptor new]};
+        for (int f = 0; f < 2; f++) {
+            sd[f].stencilCompareFunction = (MTLCompareFunction)k.sfunc[f];
+            sd[f].stencilFailureOperation = (MTLStencilOperation)k.sfail[f];
+            sd[f].depthFailureOperation = (MTLStencilOperation)k.szfail[f];
+            sd[f].depthStencilPassOperation = (MTLStencilOperation)k.szpass[f];
+            sd[f].readMask = k.vmask[f];
+            sd[f].writeMask = k.wmask[f];
+        }
+        d.frontFaceStencil = sd[0];
+        d.backFaceStencil = sd[1];
+    }
+    s = [mgl_dev newDepthStencilStateWithDescriptor:d];
+    ds_cache[key] = s;
+    return s;
+}
+
+// --- vertex input ----------------------------------------------------------------------------
+static MTLVertexFormat vertex_format(const struct mgl_attrib *a, int *bytes) {
+    int n = a->size == GL_BGRA ? 4 : a->size;
+    switch (a->type) {
+    case GL_FLOAT:
+        *bytes = 4 * n;
+        return n == 1 ? MTLVertexFormatFloat : n == 2 ? MTLVertexFormatFloat2 : n == 3 ? MTLVertexFormatFloat3 : MTLVertexFormatFloat4;
+    case GL_HALF_FLOAT_ARB:
+        *bytes = 2 * n;
+        return n == 1 ? MTLVertexFormatHalf : n == 2 ? MTLVertexFormatHalf2 : n == 3 ? MTLVertexFormatHalf3 : MTLVertexFormatHalf4;
+    case GL_UNSIGNED_BYTE:
+        *bytes = n;
+        if (a->size == GL_BGRA) return MTLVertexFormatUChar4Normalized_BGRA;
+        if (a->norm)
+            return n == 1 ? MTLVertexFormatUCharNormalized : n == 2 ? MTLVertexFormatUChar2Normalized
+                   : n == 3 ? MTLVertexFormatUChar3Normalized : MTLVertexFormatUChar4Normalized;
+        return n == 1 ? MTLVertexFormatUChar : n == 2 ? MTLVertexFormatUChar2 : n == 3 ? MTLVertexFormatUChar3 : MTLVertexFormatUChar4;
+    case GL_BYTE:
+        *bytes = n;
+        if (a->norm)
+            return n == 1 ? MTLVertexFormatCharNormalized : n == 2 ? MTLVertexFormatChar2Normalized
+                   : n == 3 ? MTLVertexFormatChar3Normalized : MTLVertexFormatChar4Normalized;
+        return n == 1 ? MTLVertexFormatChar : n == 2 ? MTLVertexFormatChar2 : n == 3 ? MTLVertexFormatChar3 : MTLVertexFormatChar4;
+    case GL_UNSIGNED_SHORT:
+        *bytes = 2 * n;
+        if (a->norm)
+            return n == 1 ? MTLVertexFormatUShortNormalized : n == 2 ? MTLVertexFormatUShort2Normalized
+                   : n == 3 ? MTLVertexFormatUShort3Normalized : MTLVertexFormatUShort4Normalized;
+        return n == 1 ? MTLVertexFormatUShort : n == 2 ? MTLVertexFormatUShort2 : n == 3 ? MTLVertexFormatUShort3 : MTLVertexFormatUShort4;
+    case GL_SHORT:
+        *bytes = 2 * n;
+        if (a->norm)
+            return n == 1 ? MTLVertexFormatShortNormalized : n == 2 ? MTLVertexFormatShort2Normalized
+                   : n == 3 ? MTLVertexFormatShort3Normalized : MTLVertexFormatShort4Normalized;
+        return n == 1 ? MTLVertexFormatShort : n == 2 ? MTLVertexFormatShort2 : n == 3 ? MTLVertexFormatShort3 : MTLVertexFormatShort4;
+    }
+    static int warned;
+    if (warned++ < 8) LOGE("mgl: vertex attribute type %#x size %d normalized %d not supported", a->type, a->size, a->norm);
+    *bytes = 0;
+    return MTLVertexFormatInvalid;
+}
+
+// Binds vertex buffers and fills the layout part of the pipeline key. Client
+// arrays (no buffer) are copied: count = vertices needed (first + count).
+static bool bind_vertices(struct mgl_ctx *c, id<MTLRenderCommandEncoder> enc, struct mgl_shader *vp, struct vtx_layout *vl,
+                          uint32_t vertices) {
+    memset(vl, 0, sizeof *vl);
+    for (int i = 0; i < MGL_ATTRIBS; i++) {
+        if (!(vp->info.attribs >> i & 1)) continue;
+        struct mgl_attrib *a = &c->attr[i];
+        if (!a->enabled) {
+            vl->fmt[i] = MTLVertexFormatFloat4;
+            vl->stride[i] = 16;
+            vl->step[i] = MTLVertexStepFunctionConstant;
+            [enc setVertexBytes:c->cur_attr[i] length:16 atIndex:i];
+            continue;
+        }
+        int bytes;
+        MTLVertexFormat f = vertex_format(a, &bytes);
+        if (f == MTLVertexFormatInvalid) return false;
+        int stride = a->stride ? a->stride : bytes;
+        vl->fmt[i] = (uint8_t)f;
+        vl->stride[i] = (uint16_t)stride;
+        vl->step[i] = a->divisor ? MTLVertexStepFunctionPerInstance : MTLVertexStepFunctionPerVertex;
+        vl->rate[i] = a->divisor ? a->divisor : 1;
+        if (a->buf) {
+            struct mgl_buf *b = mgl_buf_get(a->buf, false);
+            if (!b || !b->b) return false;
+            if (a->ptr & 3) {
+                static int warned;
+                if (warned++ < 4) LOGE("mgl: unaligned vertex offset %#x", a->ptr);
+                return false;
+            }
+            [enc setVertexBuffer:b->b offset:a->ptr atIndex:i];
+            b->busy = mgl_serial;
+        } else {
+            uint32_t len = vertices ? (vertices - 1) * stride + bytes : bytes;
+            if (len <= 4096) {
+                [enc setVertexBytes:g2h(a->ptr) length:len atIndex:i];
+            } else {
+                id<MTLBuffer> tmp = [mgl_dev newBufferWithBytes:g2h(a->ptr) length:len options:MTLResourceStorageModeShared];
+                [enc setVertexBuffer:tmp offset:0 atIndex:i];
+            }
+        }
+    }
+    return true;
+}
+
+// --- textures for a draw ---------------------------------------------------------------------
+static id<MTLTexture> dummy_tex(MTLTextureType type, bool depth) {
+    static id<MTLTexture> d2, dc, d3, dd;
+    id<MTLTexture> __strong *slot = depth ? &dd : type == MTLTextureTypeCube ? &dc : type == MTLTextureType3D ? &d3 : &d2;
+    if (!*slot) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor new];
+        td.textureType = type;
+        td.pixelFormat = depth ? MTLPixelFormatDepth32Float : MTLPixelFormatRGBA8Unorm;
+        td.width = td.height = 1;
+        td.storageMode = depth ? MTLStorageModePrivate : MTLStorageModeShared;
+        *slot = [mgl_dev newTextureWithDescriptor:td];
+        if (!depth) {
+            static const uint8_t black[4] = {0, 0, 0, 255};
+            for (int f = 0; f < (type == MTLTextureTypeCube ? 6 : 1); f++)
+                [*slot replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 slice:f withBytes:black bytesPerRow:4
+                       bytesPerImage:4];
+        }
+    }
+    return *slot;
+}
+
+static id<MTLSamplerState> dummy_sampler(bool compare) {
+    static id<MTLSamplerState> s, sc;
+    if (!s) {
+        MTLSamplerDescriptor *d = [MTLSamplerDescriptor new];
+        s = [mgl_dev newSamplerStateWithDescriptor:d];
+        d.compareFunction = MTLCompareFunctionLessEqual;
+        sc = [mgl_dev newSamplerStateWithDescriptor:d];
+    }
+    return compare ? sc : s;
+}
+
+static void bind_textures(struct mgl_ctx *c, id<MTLRenderCommandEncoder> enc, struct mgl_shader *fp) {
+    for (int u = 0; u < MGL_UNITS; u++) {
+        uint8_t kind = fp->info.tex[u];
+        if (!kind) continue;
+        GLuint n = kind == ARB_TEX_CUBE ? c->texcube[u] : kind == ARB_TEX_3D ? c->tex3d[u] : c->tex2d[u];
+        struct mgl_tex *t = mgl_tex_get(n, false);
+        MTLTextureType want = kind == ARB_TEX_CUBE ? MTLTextureTypeCube : kind == ARB_TEX_3D ? MTLTextureType3D : MTLTextureType2D;
+        bool shadow = kind == ARB_TEX_SHADOW2D;
+        if (t && t->t && t->t.textureType == want && (!shadow || t->depth)) {
+            [enc setFragmentTexture:t->t atIndex:u];
+            [enc setFragmentSamplerState:mgl_sampler(t, shadow) atIndex:u];
+            t->busy = mgl_serial;
+        } else {
+            [enc setFragmentTexture:dummy_tex(want, shadow) atIndex:u];
+            [enc setFragmentSamplerState:dummy_sampler(shadow) atIndex:u];
+        }
+    }
+}
+
+// --- draws -----------------------------------------------------------------------------------
+static int warn_once(const char *what) {
+    static const char *seen[64];
+    for (int i = 0; i < 64; i++) {
+        if (seen[i] == what) return 0;
+        if (!seen[i]) {
+            seen[i] = what;
+            LOGE("mgl: %s", what);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static MTLPrimitiveType prim_type(GLenum mode, bool *ok) {
+    *ok = true;
+    switch (mode) {
+    case GL_POINTS: return MTLPrimitiveTypePoint;
+    case GL_LINES: return MTLPrimitiveTypeLine;
+    case GL_LINE_STRIP: return MTLPrimitiveTypeLineStrip;
+    case GL_TRIANGLES: return MTLPrimitiveTypeTriangle;
+    case GL_TRIANGLE_STRIP: return MTLPrimitiveTypeTriangleStrip;
+    default: *ok = false; return MTLPrimitiveTypeTriangle;
+    }
+}
+
+static void bind_constants(id<MTLRenderCommandEncoder> enc, bool vertex, const float (*local)[4], int nlocal,
+                           const float (*env)[4], int nenv) {
+    static const float zero[4];
+    const void *lp = nlocal ? (const void *)local : zero, *ep = nenv ? (const void *)env : zero;
+    NSUInteger ll = nlocal ? 16 * nlocal : 16, el = nenv ? 16 * nenv : 16;
+    if (vertex) {
+        [enc setVertexBytes:lp length:ll atIndex:20];
+        [enc setVertexBytes:ep length:el atIndex:21];
+    } else {
+        [enc setFragmentBytes:lp length:ll atIndex:0];
+        [enc setFragmentBytes:ep length:el atIndex:1];
+    }
+}
+
+// Common draw setup; returns the encoder ready for the draw call, or nil to skip.
+static id<MTLRenderCommandEncoder> prepare_draw(struct mgl_ctx *c, uint32_t vertices) {
+    struct mgl_prog *vp = c->vp_on ? mgl_prog_get(c->vp, false) : NULL;
+    struct mgl_prog *fp = c->fp_on ? mgl_prog_get(c->fp, false) : NULL;
+    if (!vp || !fp) {
+        warn_once("fixed-function draw skipped (no vertex or fragment program)");
+        return STAT(skip_ff), nil;
+    }
+    struct mgl_shader *vs = vp->sh, *fs = fp->sh;
+    uint64_t tw = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (!vs || !fs || !mgl_shader_ready(vs) || !mgl_shader_ready(fs)) return STAT(skip_prog), nil;
+    tw = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tw;
+    if (tw > 20000000) LOGI("mgl: draw waited %.1f ms for shaders %u/%u", tw / 1e6, vs->serial, fs->serial);
+    id<MTLRenderCommandEncoder> enc = pass_for_draw(c);
+    if (!enc) return STAT(skip_target), nil;
+    const struct mgl_target *t = &c->cur;
+
+    struct pipe_key k;
+    memset(&k, 0, sizeof k);
+    if (!bind_vertices(c, enc, vs, &k.vl, vertices)) return STAT(skip_vtx), nil;
+    k.vp = vs->serial, k.fp = fs->serial;
+    for (int i = 0; i < MGL_COLOR_ATTS; i++) {
+        k.color_pf[i] = t->color[i] ? (uint16_t)t->color[i].pixelFormat : 0;
+        k.mask[i] = c->color_mask[i];
+    }
+    k.depth_pf = t->depth ? (uint16_t)t->depth.pixelFormat : 0;
+    k.stencil_pf = t->stencil ? (uint16_t)t->stencil.pixelFormat : 0;
+    k.samples = (uint8_t)t->samples;
+    k.alpha_func = c->alpha_test ? (uint8_t)(c->alpha_func - GL_NEVER) : 7;
+    k.alpha_to_coverage = c->alpha_to_coverage;
+    k.blend = c->blend;
+    if (c->blend) {
+        k.bsrc_rgb = c->blend_src_rgb, k.bdst_rgb = c->blend_dst_rgb, k.bsrc_a = c->blend_src_a, k.bdst_a = c->blend_dst_a;
+        k.beq_rgb = c->blend_eq_rgb, k.beq_a = c->blend_eq_a;
+    }
+    uint64_t tp = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    id<MTLRenderPipelineState> ps = pipeline(c, vs, fs, &k);
+    tp = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tp;
+    if (tp > 20000000) LOGI("mgl: pipeline for shaders %u/%u took %.1f ms", vs->serial, fs->serial, tp / 1e6);
+    if (!ps) return STAT(skip_pipe), nil;
+    if (ps != c->enc_pipe) [enc setRenderPipelineState:ps], c->enc_pipe = ps;
+    id<MTLDepthStencilState> ds = depth_stencil(c, t->depth != nil, t->stencil != nil);
+    if (ds != c->enc_ds) [enc setDepthStencilState:ds], c->enc_ds = ds;
+    if (c->stencil_test) [enc setStencilFrontReferenceValue:c->stencil_ref[0] & 0xff backReferenceValue:c->stencil_ref[1] & 0xff];
+    if (c->blend) [enc setBlendColorRed:c->blend_color[0] green:c->blend_color[1] blue:c->blend_color[2] alpha:c->blend_color[3]];
+
+    // GL's front face is counter-clockwise in its window space; rendering flips y
+    [enc setFrontFacingWinding:c->front_face == GL_CCW ? MTLWindingClockwise : MTLWindingCounterClockwise];
+    [enc setCullMode:!c->cull ? MTLCullModeNone : c->cull_mode == GL_FRONT ? MTLCullModeFront
+                     : c->cull_mode == GL_BACK ? MTLCullModeBack : MTLCullModeNone];
+    if (c->cull && c->cull_mode == GL_FRONT_AND_BACK) return nil;
+    [enc setViewport:(MTLViewport){c->viewport[0], c->viewport[1], c->viewport[2], c->viewport[3], c->depth_near, c->depth_far}];
+    MTLScissorRect sr = {0, 0, (NSUInteger)t->w, (NSUInteger)t->h};
+    if (c->scissor_test) {
+        int x0 = c->scissor[0] < 0 ? 0 : c->scissor[0], y0 = c->scissor[1] < 0 ? 0 : c->scissor[1];
+        int x1 = c->scissor[0] + c->scissor[2], y1 = c->scissor[1] + c->scissor[3];
+        if (x1 > t->w) x1 = t->w;
+        if (y1 > t->h) y1 = t->h;
+        if (x1 <= x0 || y1 <= y0) return STAT(skip_scissor), nil; // nothing to draw
+        sr = (MTLScissorRect){(NSUInteger)x0, (NSUInteger)y0, (NSUInteger)(x1 - x0), (NSUInteger)(y1 - y0)};
+    }
+    [enc setScissorRect:sr];
+    if (c->poly_offset) [enc setDepthBias:c->poly_units slopeScale:c->poly_factor clamp:0];
+    else [enc setDepthBias:0 slopeScale:0 clamp:0];
+
+    bind_constants(enc, true, (const float(*)[4])vp->local, vs->info.locals, (const float(*)[4])c->vp_env, vs->info.envs);
+    bind_constants(enc, false, (const float(*)[4])fp->local, fs->info.locals, (const float(*)[4])c->fp_env, fs->info.envs);
+    float st[4] = {c->alpha_ref, 0, 0, 0};
+    [enc setFragmentBytes:st length:16 atIndex:2];
+    bind_textures(c, enc, fs);
+    c->enc_drawn = true;
+    STAT(draws);
+    return enc;
+}
+
+static void draw_arrays(struct mgl_ctx *c, GLenum mode, GLint first, GLsizei count, GLsizei instances) {
+    bool ok;
+    MTLPrimitiveType pt = prim_type(mode, &ok);
+    if (!ok) {
+        warn_once("draw mode not supported (fan/quads)");
+        return;
+    }
+    if (count <= 0 || instances <= 0) return;
+    @autoreleasepool {
+        id<MTLRenderCommandEncoder> enc = prepare_draw(c, first + count);
+        if (!enc) return;
+        [enc drawPrimitives:pt vertexStart:first vertexCount:count instanceCount:instances];
+    }
+}
+
+static void draw_elements(struct mgl_ctx *c, GLenum mode, GLsizei count, GLenum type, gaddr_t indices, GLsizei instances,
+                          GLint base_vertex) {
+    bool ok;
+    MTLPrimitiveType pt = prim_type(mode, &ok);
+    if (!ok) {
+        warn_once("draw mode not supported (fan/quads)");
+        return;
+    }
+    if (count <= 0 || instances <= 0) return;
+    int isize = type == GL_UNSIGNED_INT ? 4 : type == GL_UNSIGNED_SHORT ? 2 : 1;
+    @autoreleasepool {
+        struct mgl_buf *ib = c->elem_buf ? mgl_buf_get(c->elem_buf, false) : NULL;
+        const uint8_t *idx = ib ? mgl_buf_ptr(ib, indices) : g2h(indices);
+        if (!idx) return;
+        // client vertex arrays need the highest index
+        uint32_t vertices = 0;
+        bool client = false;
+        for (int i = 0; i < MGL_ATTRIBS; i++)
+            if (c->attr[i].enabled && !c->attr[i].buf) client = true;
+        if (client) {
+            for (GLsizei i = 0; i < count; i++) {
+                uint32_t v = isize == 4 ? ((const uint32_t *)idx)[i] : isize == 2 ? ((const uint16_t *)idx)[i] : idx[i];
+                if (v + 1 > vertices) vertices = v + 1;
+            }
+            vertices += base_vertex > 0 ? base_vertex : 0;
+        }
+        id<MTLRenderCommandEncoder> enc = prepare_draw(c, vertices);
+        if (!enc) return;
+        id<MTLBuffer> buf;
+        NSUInteger off = 0;
+        if (ib && isize > 1 && !(indices % isize)) {
+            buf = ib->b, off = indices;
+            ib->busy = mgl_serial;
+        } else {
+            // client indices, byte indices or misaligned offsets: copy (bytes become shorts)
+            size_t n = (size_t)count * (isize == 1 ? 2 : isize);
+            buf = [mgl_dev newBufferWithLength:n options:MTLResourceStorageModeShared];
+            if (isize == 1)
+                for (GLsizei i = 0; i < count; i++) ((uint16_t *)buf.contents)[i] = idx[i];
+            else memcpy(buf.contents, idx, n);
+        }
+        [enc drawIndexedPrimitives:pt indexCount:count
+                         indexType:isize == 4 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16
+                       indexBuffer:buf indexBufferOffset:off instanceCount:instances baseVertex:base_vertex baseInstance:0];
+    }
+}
+
+MGL_THUNK(glDrawArrays) { draw_arrays(mgl_cur(), ARG(0), ARGI(1), ARGI(2), 1); }
+MGL_THUNK(glDrawArraysInstanced) { draw_arrays(mgl_cur(), ARG(0), ARGI(1), ARGI(2), ARGI(3)); }
+MGL_THUNK(glDrawElements) { draw_elements(mgl_cur(), ARG(0), ARGI(1), ARG(2), ARG(3), 1, 0); }
+MGL_THUNK(glDrawElementsBaseVertex) { draw_elements(mgl_cur(), ARG(0), ARGI(1), ARG(2), ARG(3), 1, ARGI(4)); }
+MGL_THUNK(glDrawElementsInstanced) { draw_elements(mgl_cur(), ARG(0), ARGI(1), ARG(2), ARG(3), ARGI(4), 0); }
+MGL_THUNK(glDrawElementsInstancedBaseVertex) {
+    draw_elements(mgl_cur(), ARG(0), ARGI(1), ARG(2), ARG(3), ARGI(4), ARGI(5));
+}
+MGL_THUNK(glDrawRangeElements) { draw_elements(mgl_cur(), ARG(0), ARGI(3), ARG(4), ARG(5), 1, 0); }
+
+// --- blits -----------------------------------------------------------------------------------
+static NSString *const blit_src =
+    @"#include <metal_stdlib>\nusing namespace metal;\n"
+     "struct V { float4 pos [[position]]; float2 uv; };\n"
+     "vertex V blit_vs(uint vid [[vertex_id]], constant float4 &rect [[buffer(0)]]) {\n"
+     "  float2 p = float2(float(vid & 1), float(vid >> 1));\n"
+     "  V o; o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0); o.pos.y = -o.pos.y;\n"
+     "  o.uv = mix(rect.xy, rect.zw, p); return o; }\n"
+     "fragment float4 blit_fs(V in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {\n"
+     "  return t.sample(s, in.uv, level(0)); }\n";
+
+// Draws src (normalized rect x0,y0,x1,y1 in texture coordinates; row 0 =
+// bottom) into dst_rect (pixels x0,y0,x1,y1). flip_dst_rows: dst has row 0 at
+// the top (a drawable).
+void mgl_blit_quad(struct mgl_ctx *c, id<MTLTexture> src, int src_level, const float src_rect[4], id<MTLTexture> dst,
+                   const int dst_rect[4], bool linear, bool flip_dst_rows) {
+    static id<MTLLibrary> lib;
+    static NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *ps_cache;
+    static id<MTLSamplerState> s_lin, s_near;
+    if (!lib) {
+        NSError *e = nil;
+        lib = [mgl_dev newLibraryWithSource:blit_src options:nil error:&e];
+        if (!lib) {
+            LOGE("mgl: blit shader: %s", e.localizedDescription.UTF8String);
+            return;
+        }
+        ps_cache = [NSMutableDictionary new];
+        MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+        s_near = [mgl_dev newSamplerStateWithDescriptor:sd];
+        sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear;
+        s_lin = [mgl_dev newSamplerStateWithDescriptor:sd];
+    }
+    id<MTLRenderPipelineState> ps = ps_cache[@(dst.pixelFormat)];
+    if (!ps) {
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = [lib newFunctionWithName:@"blit_vs"];
+        pd.fragmentFunction = [lib newFunctionWithName:@"blit_fs"];
+        pd.colorAttachments[0].pixelFormat = dst.pixelFormat;
+        NSError *e = nil;
+        ps = [mgl_dev newRenderPipelineStateWithDescriptor:pd error:&e];
+        if (!ps) {
+            LOGE("mgl: blit pipeline: %s", e.localizedDescription.UTF8String);
+            return;
+        }
+        ps_cache[@(dst.pixelFormat)] = ps;
+    }
+    mgl_end_pass(c);
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = dst;
+    rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> enc = [mgl_cmdbuf(c) renderCommandEncoderWithDescriptor:rp];
+    [enc setRenderPipelineState:ps];
+    // the quad spans the viewport; its v runs from src y0 (bottom) to y1
+    float rect[4] = {src_rect[0], src_rect[1], src_rect[2], src_rect[3]};
+    int x0 = dst_rect[0], y0 = dst_rect[1], x1 = dst_rect[2], y1 = dst_rect[3];
+    double vy = y0, vh = y1 - y0;
+    if (flip_dst_rows) vy = (double)dst.height - y0, vh = -(double)(y1 - y0);
+    [enc setViewport:(MTLViewport){x0, vy, x1 - x0, vh, 0, 1}];
+    [enc setVertexBytes:rect length:16 atIndex:0];
+    id<MTLTexture> view = src;
+    if (src_level || src.textureType != MTLTextureType2D)
+        view = [src newTextureViewWithPixelFormat:src.pixelFormat textureType:MTLTextureType2D
+                                           levels:NSMakeRange(src_level, 1) slices:NSMakeRange(0, 1)];
+    [enc setFragmentTexture:view atIndex:0];
+    [enc setFragmentSamplerState:linear ? s_lin : s_near atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+    [enc endEncoding];
+}
+
+MGL_THUNK(glBlitFramebuffer) {
+    struct mgl_ctx *c = mgl_cur();
+    int s[4] = {ARGI(0), ARGI(1), ARGI(2), ARGI(3)}, d[4] = {ARGI(4), ARGI(5), ARGI(6), ARGI(7)};
+    GLbitfield mask = ARG(8);
+    GLenum filter = ARG(9);
+    struct mgl_target rt, dt;
+    if (!mgl_fbo_target(c, c->read_fbo, false, &rt) || !mgl_fbo_target(c, c->draw_fbo, true, &dt)) return;
+    @autoreleasepool {
+        // a clear waiting for the destination happens before the blit
+        if (c->pending_clear.on) pass_for_draw(c);
+        if (mask & GL_COLOR_BUFFER_BIT) {
+            id<MTLTexture> src = rt.color[0];
+            if (src && src.textureType == MTLTextureType2DMultisample) {
+                warn_once("blit from a multisampled framebuffer not supported");
+            } else if (src) {
+                float sr[4] = {(float)s[0] / src.width, (float)s[1] / src.height, (float)s[2] / src.width,
+                               (float)s[3] / src.height};
+                for (int i = 0; i < MGL_COLOR_ATTS; i++)
+                    if (dt.color[i]) mgl_blit_quad(c, src, rt.color_level[0], sr, dt.color[i], d, filter == GL_LINEAR, false);
+            }
+        }
+        if (mask & (GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT)) {
+            id<MTLTexture> sd = rt.depth ? rt.depth : rt.stencil, dd = dt.depth ? dt.depth : dt.stencil;
+            if (sd && dd && sd.pixelFormat == dd.pixelFormat && s[2] - s[0] == d[2] - d[0] && s[3] - s[1] == d[3] - d[1] &&
+                sd.sampleCount == dd.sampleCount) {
+                mgl_end_pass(c);
+                id<MTLBlitCommandEncoder> be = [mgl_cmdbuf(c) blitCommandEncoder];
+                [be copyFromTexture:sd sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(s[0], s[1], 0)
+                         sourceSize:MTLSizeMake(s[2] - s[0], s[3] - s[1], 1) toTexture:dd destinationSlice:0
+                   destinationLevel:0 destinationOrigin:MTLOriginMake(d[0], d[1], 0)];
+                [be endEncoding];
+            } else if (sd && dd) {
+                warn_once("depth/stencil blit with scaling or format change not supported");
+            }
+        }
+    }
+}
+
+// --- present ---------------------------------------------------------------------------------
+void mgl_view_attached(CGLContextObj cgl, NSView *view); // main thread
+struct mgl_ctx *mgl_ctx_for(CGLContextObj g);
+
+static void layer_size(struct mgl_ctx *c, NSView *view) {
+    CGFloat scale = view.window ? view.window.backingScaleFactor : 2;
+    NSRect b = view.bounds;
+    c->layer.frame = b;
+    c->layer.contentsScale = scale;
+    c->view_w = (int)(b.size.width * scale), c->view_h = (int)(b.size.height * scale);
+    if (c->view_w > 0 && c->view_h > 0) c->layer.drawableSize = CGSizeMake(c->view_w, c->view_h);
+}
+
+// NSOpenGLContext -setView: / -update (objc_msg.m): put a CAMetalLayer on the
+// view; the OpenGL surface underneath is never presented.
+void mgl_view_attached(CGLContextObj cgl, NSView *view) {
+    if (!mgl_enabled || !view) return;
+    mgl_init();
+    // the context may not have been made current yet
+    struct mgl_ctx *c = mgl_ctx_for(cgl);
+    if (!c) {
+        CGLContextObj prev = CGLGetCurrentContext();
+        CGLSetCurrentContext(cgl);
+        c = mgl_cur();
+        CGLSetCurrentContext(prev);
+    }
+    if (!c->layer) {
+        CAMetalLayer *l = [CAMetalLayer layer];
+        l.device = mgl_dev;
+        l.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        l.framebufferOnly = NO;
+        l.displaySyncEnabled = NO;
+        l.maximumDrawableCount = 3;
+        l.zPosition = 1000;
+        l.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+        view.wantsLayer = YES;
+        [view.layer addSublayer:l];
+        c->layer = l;
+        LOGI("mgl: Metal layer on view %p", (__bridge void *)view);
+    }
+    layer_size(c, view);
+}
+
+extern void gl_frame_presented(uint64_t flush_ns); // gl_cgl.c: fps statistics, frame counter
+struct glshot;
+extern struct glshot *gl_shot_take(void);
+extern void gl_shot_done(struct glshot *s, int w, int h, uint8_t *px);
+
+// Copies the default framebuffer into RGBA pixels, bottom row first (autoplay screenshots).
+static void capture(struct mgl_ctx *c, struct glshot *req) {
+    id<MTLTexture> t = c->fb_color;
+    int w = (int)t.width, h = (int)t.height;
+    id<MTLBuffer> buf = [mgl_dev newBufferWithLength:(NSUInteger)w * h * 4 options:MTLResourceStorageModeShared];
+    mgl_end_pass(c);
+    id<MTLBlitCommandEncoder> be = [mgl_cmdbuf(c) blitCommandEncoder];
+    [be copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
+               toBuffer:buf destinationOffset:0 destinationBytesPerRow:(NSUInteger)w * 4 destinationBytesPerImage:(NSUInteger)w * h * 4];
+    [be endEncoding];
+    mgl_submit(c, true);
+    uint8_t *px = malloc((size_t)w * h * 4);
+    const uint8_t *s = buf.contents;
+    for (size_t i = 0; i < (size_t)w * h; i++)
+        px[4 * i] = s[4 * i + 2], px[4 * i + 1] = s[4 * i + 1], px[4 * i + 2] = s[4 * i], px[4 * i + 3] = s[4 * i + 3];
+    gl_shot_done(req, w, h, px);
+}
+
+MGL_THUNK(CGLFlushDrawable) {
+    struct mgl_ctx *c = mgl_ctx_for((CGLContextObj)hobj_unwrap(ARG(0)));
+    if (!c) c = mgl_cur();
+    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    @autoreleasepool {
+        if (c->pending_clear.on) pass_for_draw(c);
+        mgl_ensure_default_fb(c);
+        struct glshot *req = gl_shot_take();
+        if (req) capture(c, req);
+        id<CAMetalDrawable> d = c->layer ? [c->layer nextDrawable] : nil;
+        STAT(presents);
+        if (!d) STAT(no_drawable);
+        static uint64_t last;
+        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (now - last > 1000000000ull) {
+            last = now;
+            LOGI("mgl: ctx %p layer %p view %dx%d fb %dx%d: %u presents (%u without drawable), %u draws, %u passes, %u "
+                 "clears; skipped: %u fixed-function, %u program, %u target, %u vertex, %u pipeline, %u scissor",
+                 (void *)c->cgl, (__bridge void *)c->layer, c->view_w, c->view_h, (int)c->fb_color.width,
+                 (int)c->fb_color.height, mst.presents, mst.no_drawable, mst.draws, mst.passes, mst.clears, mst.skip_ff,
+                 mst.skip_prog, mst.skip_target, mst.skip_vtx, mst.skip_pipe, mst.skip_scissor);
+            memset(&mst, 0, sizeof mst);
+        }
+        if (d) {
+            float sr[4] = {0, 0, 1, 1};
+            int dr[4] = {0, 0, (int)d.texture.width, (int)d.texture.height};
+            mgl_blit_quad(c, c->fb_color, 0, sr, d.texture, dr, true, true);
+            [mgl_cmdbuf(c) presentDrawable:d];
+        }
+        mgl_submit(c, false);
+    }
+    gl_frame_presented(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0);
+    RET(0);
+}
+
+MGL_THUNK(CGLSetParameter) {
+    // kCGLCPSurfaceBackingSize: the size of the default framebuffer
+    if (ARGI(1) == kCGLCPSurfaceBackingSize && ARG(2)) {
+        struct mgl_ctx *c = mgl_ctx_for((CGLContextObj)hobj_unwrap(ARG(0)));
+        if (!c) c = mgl_cur();
+        c->backing_w = (int)gread32(ARG(2)), c->backing_h = (int)gread32(ARG(2) + 4);
+        LOGI("mgl: backing size %dx%d", c->backing_w, c->backing_h);
+    }
+    thunk_original(r->thunk_id)(r);
+}
+
+// --- readback --------------------------------------------------------------------------------
+MGL_THUNK(glReadPixels) {
+    struct mgl_ctx *c = mgl_cur();
+    int x = ARGI(0), y = ARGI(1), w = ARGI(2), h = ARGI(3);
+    GLenum format = ARG(4), type = ARG(5);
+    struct mgl_target t;
+    if (!mgl_fbo_target(c, c->read_fbo, false, &t) || !t.color[0] || w <= 0 || h <= 0) return;
+    if (!((format == GL_BGRA || format == GL_RGBA) && (type == GL_UNSIGNED_BYTE || type == GL_UNSIGNED_INT_8_8_8_8_REV)) ||
+        t.color[0].pixelFormat != MTLPixelFormatBGRA8Unorm) {
+        warn_once("glReadPixels format not supported");
+        return;
+    }
+    @autoreleasepool {
+        if (c->pending_clear.on) pass_for_draw(c);
+        id<MTLBuffer> buf = [mgl_dev newBufferWithLength:(NSUInteger)w * h * 4 options:MTLResourceStorageModeShared];
+        mgl_end_pass(c);
+        id<MTLBlitCommandEncoder> be = [mgl_cmdbuf(c) blitCommandEncoder];
+        [be copyFromTexture:t.color[0] sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(x, y, 0)
+                 sourceSize:MTLSizeMake(w, h, 1) toBuffer:buf destinationOffset:0 destinationBytesPerRow:(NSUInteger)w * 4
+         destinationBytesPerImage:(NSUInteger)w * h * 4];
+        [be endEncoding];
+        mgl_submit(c, true);
+        uint8_t *dst;
+        if (c->pack_buf) {
+            struct mgl_buf *pb = mgl_buf_get(c->pack_buf, false);
+            dst = pb ? mgl_buf_ptr(pb, ARG(6)) : NULL;
+        } else {
+            dst = g2h(ARG(6));
+        }
+        if (!dst) return;
+        const uint8_t *s = buf.contents;
+        size_t row = (size_t)(c->pack_row_len ? c->pack_row_len : w) * 4;
+        for (int j = 0; j < h; j++)
+            for (int i = 0; i < w; i++) {
+                const uint8_t *p = s + ((size_t)j * w + i) * 4;
+                uint8_t *q = dst + j * row + (size_t)i * 4;
+                if (format == GL_BGRA) memcpy(q, p, 4);
+                else q[0] = p[2], q[1] = p[1], q[2] = p[0], q[3] = p[3];
+            }
+    }
+}

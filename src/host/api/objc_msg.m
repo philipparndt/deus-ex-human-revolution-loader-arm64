@@ -109,6 +109,8 @@ static void call_host(struct guest_regs *r, id recv, Class lookup_cls, SEL sel, 
 static bool special_format_selector(SEL sel);
 
 // Methods that must run on the main thread on current macOS.
+void mgl_view_attached(CGLContextObj cgl, NSView *view); // mgl_draw.m
+
 static bool needs_main_thread(id recv, SEL sel) {
     static Class glctx, view, window, app;
     if (!glctx) {
@@ -327,6 +329,9 @@ static void call_host(struct guest_regs *r, id recv, Class lookup_cls, SEL sel, 
             mainq_run(^{
                 @try {
                     marshal_call_host(recv, sel, imp, &mc);
+                    if (mgl_enabled && (sel == @selector(setView:) || sel == @selector(update)) &&
+                        [recv isKindOfClass:[NSOpenGLContext class]])
+                        mgl_view_attached([(NSOpenGLContext *)recv CGLContextObj], [(NSOpenGLContext *)recv view]);
                 } @catch (NSException *e) {
                     exc = [e retain];
                 }
@@ -335,6 +340,9 @@ static void call_host(struct guest_regs *r, id recv, Class lookup_cls, SEL sel, 
             if (exc) @throw [exc autorelease];
         } else {
             marshal_call_host(recv, sel, imp, &mc);
+            if (mgl_enabled && pthread_main_np() && (sel == @selector(setView:) || sel == @selector(update)) &&
+                [recv isKindOfClass:[NSOpenGLContext class]])
+                mgl_view_attached([(NSOpenGLContext *)recv CGLContextObj], [(NSOpenGLContext *)recv view]);
         }
     } @catch (NSException *e) {
         LOGI("objc: host exception %s in %s: %s", e.name.UTF8String, sel_getName(sel), e.reason.UTF8String ?: "");

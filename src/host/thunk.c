@@ -21,6 +21,7 @@
 static struct {
     const char *name;
     thunk_fn fn;
+    thunk_fn orig; // before a DXH_METAL replacement
     gaddr_t stub;
 } thunks[MAX_THUNKS];
 static uint32_t nthunks;
@@ -38,24 +39,54 @@ static gaddr_t add_thunk(const char *name, thunk_fn fn) {
     uint32_t id = nthunks++;
     thunks[id].name = name;
     thunks[id].fn = fn;
+    thunks[id].orig = fn;
     thunks[id].stub = cpu_make_stub(id);
     gaddr_t stub = thunks[id].stub;
     pthread_mutex_unlock(&thunk_lock);
     return stub;
 }
 
+bool mgl_enabled;
+
+// DXH_METAL: GL entry points without a Metal implementation log their first
+// call and run the original (OpenGL) thunk.
+static void mgl_unimplemented(struct guest_regs *r) {
+    uint32_t id = r->thunk_id;
+    static uint8_t warned[MAX_THUNKS];
+    if (!warned[id]) {
+        warned[id] = 1;
+        LOGE("mgl: %s not implemented (args %#x %#x %#x), using OpenGL", thunks[id].name, gread32(r->esp + 4),
+             gread32(r->esp + 8), gread32(r->esp + 12));
+    }
+    thunks[id].orig(r);
+}
+
+thunk_fn thunk_original(uint32_t id) { return id < nthunks ? thunks[id].orig : NULL; }
+
 void thunks_init(void) {
     strmap_init(&symbols);
-    unsigned long size = 0;
+    unsigned long size = 0, msize = 0;
     const struct hostsym_def *defs =
         (const struct hostsym_def *)getsectiondata(&_mh_execute_header, "__DATA", "__dxsyms", &size);
     size_t n = defs ? size / sizeof *defs : 0;
-    size_t nfn = 0, ndata = 0;
+    size_t nfn = 0, ndata = 0, nmgl = 0;
+    const char *me = getenv("DXH_METAL");
+    mgl_enabled = me && atoi(me) > 0;
+    const struct hostsym_def *mdefs =
+        mgl_enabled ? (const struct hostsym_def *)getsectiondata(&_mh_execute_header, "__DATA", "__dxmgl", &msize) : NULL;
+    size_t nm = mdefs ? msize / sizeof *mdefs : 0;
     for (size_t i = 0; i < n; i++) {
         gaddr_t addr;
         if (defs[i].fn) {
             addr = add_thunk(defs[i].name, defs[i].fn);
             nfn++;
+            if (mgl_enabled) {
+                uint32_t id = nthunks - 1;
+                bool found = false;
+                for (size_t k = 0; k < nm && !found; k++)
+                    if (!strcmp(mdefs[k].name, defs[i].name)) thunks[id].fn = mdefs[k].fn, found = true, nmgl++;
+                if (!found && !strncmp(defs[i].name, "_gl", 3)) thunks[id].fn = mgl_unimplemented;
+            }
         } else {
             addr = gheap_calloc(1, defs[i].data_size ? defs[i].data_size : 4);
             ndata++;
@@ -70,6 +101,7 @@ void thunks_init(void) {
         defs[i].data_init((gaddr_t)addr);
     }
     LOGI("thunks: %zu functions, %zu data symbols", nfn, ndata);
+    if (mgl_enabled) LOGI("mgl: Metal renderer, %zu of %zu replacements bound", nmgl, nm);
     spikes_init();
 }
 
@@ -162,7 +194,31 @@ bool thunk_is_waiting_call(const char *n) {
     return false;
 }
 
+// DXH_GL_INVENTORY=1: log the first calls of each GL entry point with distinct
+// first two arguments (enums, formats, modes), up to 48 per function.
+static bool gl_inventory;
+static void gl_inventory_note(uint32_t id, struct guest_regs *r) {
+    const char *n = thunks[id].name;
+    if (n[0] != '_' || n[1] != 'g' || n[2] != 'l') return;
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static uint64_t (*seen)[48];
+    static uint8_t *nseen;
+    uint64_t key = (uint64_t)gread32(r->esp + 4) << 32 | gread32(r->esp + 8);
+    pthread_mutex_lock(&lock);
+    if (!seen) seen = calloc(MAX_THUNKS, sizeof *seen), nseen = calloc(MAX_THUNKS, 1);
+    bool add = nseen[id] < 48;
+    for (int i = 0; add && i < nseen[id]; i++)
+        if (seen[id][i] == key) add = false;
+    if (add) seen[id][nseen[id]++] = key;
+    pthread_mutex_unlock(&lock);
+    if (add)
+        LOGI("gl-inv: %s(%#x, %#x, %#x, %#x, %#x, %#x, %#x, %#x)", n, gread32(r->esp + 4), gread32(r->esp + 8),
+             gread32(r->esp + 12), gread32(r->esp + 16), gread32(r->esp + 20), gread32(r->esp + 24),
+             gread32(r->esp + 28), gread32(r->esp + 32));
+}
+
 static void thunk_stats_init(void) {
+    gl_inventory = getenv("DXH_GL_INVENTORY") && atoi(getenv("DXH_GL_INVENTORY")) > 0;
     const char *e = getenv("DXH_THUNK_STATS");
     int secs = e ? atoi(e) : 0;
     const char *slow = getenv("DXH_SLOW_MS");
@@ -172,7 +228,7 @@ static void thunk_stats_init(void) {
         thunk_stats = secs;
         pthread_create(&t, NULL, thunk_stats_thread, NULL);
     } else {
-        thunk_stats = slow_ns ? 1u << 30 : 0; // timing path only, no periodic report
+        thunk_stats = slow_ns || gl_inventory ? 1u << 30 : 0; // timing path only, no periodic report
     }
 }
 
@@ -193,6 +249,7 @@ void host_dispatch(struct guest_regs *r) {
             uint64_t n0 = slow_ns ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
             LOGT("-> %s(%#x, %#x, %#x, %#x) ret=%#x", thunks[id].name, gread32(r->esp + 4), gread32(r->esp + 8),
                  gread32(r->esp + 12), gread32(r->esp + 16), gread32(r->esp));
+            if (gl_inventory) gl_inventory_note(id, r);
             if (spikes_on) spikes_thunk_enter(id, r);
             thunks[id].fn(r);
             if (spikes_on) spikes_thunk_exit();

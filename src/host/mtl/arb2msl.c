@@ -155,6 +155,11 @@ static int note_local(struct ctx *c, int idx) {
     return idx;
 }
 
+static int note_env(struct ctx *c, int idx) {
+    if (idx + 1 > c->info->envs) c->info->envs = idx + 1;
+    return idx;
+}
+
 // MSL lvalue/rvalue for a binding like "fragment.texcoord[2]" (whole text, no swizzle).
 static bool binding_expr(struct ctx *c, const char *p, const char *e, char *out, int outlen) {
     int a, b;
@@ -196,7 +201,7 @@ static bool binding_expr(struct ctx *c, const char *p, const char *e, char *out,
     } else if (starts(p, e, "program.env")) {
         q = p + 11;
         if (!parse_index(&q, e, &a, &b)) return false;
-        snprintf(out, outlen, "env[%d]", a);
+        snprintf(out, outlen, "env[%d]", note_env(c, a));
     } else {
         return false;
     }
@@ -213,7 +218,7 @@ static const char *lit(float v, char buf[32]) {
 
 static void ent_expr(struct ctx *c, const struct ent *en, char *out, int outlen) {
     if (en->kind == ENT_LOCAL) snprintf(out, outlen, "local[%d]", note_local(c, en->idx));
-    else if (en->kind == ENT_ENV) snprintf(out, outlen, "env[%d]", en->idx);
+    else if (en->kind == ENT_ENV) snprintf(out, outlen, "env[%d]", note_env(c, en->idx));
     else {
         char a[32], b[32], c2[32], d[32];
         snprintf(out, outlen, "float4(%s, %s, %s, %s)", lit(en->v[0], a), lit(en->v[1], b), lit(en->v[2], c2), lit(en->v[3], d));
@@ -809,8 +814,10 @@ char *arb2msl(const char *src, int len, struct arb_info *info, char *err, int er
                     sb_add(&o, "#define DX_TEX2D_%d(...) float4(float3(t%d.sample(s%d, __VA_ARGS__)), 1.0)\n", i, i, i);
             }
             sb_add(&o, "#define DX_TEX2D_GRAD(u, c, x, y) DX_TEX2D_##u(c, gradient2d(x, y))\n");
+            sb_add(&o, "constant int dx_alpha_func [[function_constant(0)]];\n");
             sb_add(&o, "fragment float4 dx_fp(VOut in [[stage_in]], bool front [[front_facing]],\n"
-                       "                      constant float4 *local [[buffer(0)]], constant float4 *env [[buffer(1)]]");
+                       "                      constant float4 *local [[buffer(0)]], constant float4 *env [[buffer(1)]],\n"
+                       "                      constant float4 &dx_state [[buffer(2)]]");
             static const char *types[] = {"", "texture2d<float>", "texturecube<float>", "depth2d<float>", "texture3d<float>"};
             for (int i = 0; i < 16; i++)
                 if (info->tex[i])
@@ -832,7 +839,14 @@ char *arb2msl(const char *src, int len, struct arb_info *info, char *err, int er
         }
         sb_add(&o, "%s", c.body.p ? c.body.p : "");
         if (info->vertex) sb_add(&o, "    out.pos.y = -out.pos.y;\n    out.pos.z = (out.pos.z + out.pos.w) * 0.5;\n    return out;\n}\n");
-        else sb_add(&o, "    return o_color;\n}\n");
+        else
+            sb_add(&o, "    if (dx_alpha_func != 7) {\n"
+                       "        float a = o_color.w, ref = dx_state.x;\n"
+                       "        bool pass = dx_alpha_func == 1 ? a < ref : dx_alpha_func == 2 ? a == ref : dx_alpha_func == 3 ? a <= ref :\n"
+                       "                    dx_alpha_func == 4 ? a > ref : dx_alpha_func == 5 ? a != ref : dx_alpha_func == 6 ? a >= ref : false;\n"
+                       "        if (!pass) discard_fragment();\n"
+                       "    }\n"
+                       "    return o_color;\n}\n");
         res = o.p;
     }
     for (int i = 0; i < c.nsyms; i++) free(c.syms[i].ents);

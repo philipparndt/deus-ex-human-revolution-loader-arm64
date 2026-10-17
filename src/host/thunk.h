@@ -30,6 +30,15 @@ struct hostsym_def {
 
 #define THUNK(sym) THUNK_AS(sym, "_" #sym)
 
+// Metal renderer (DXH_METAL=1, src/host/mgl): replaces the thunk of the same
+// symbol. GL functions without a replacement then log once and fall back.
+#define MGL_SECTION __attribute__((used, section("__DATA,__dxmgl")))
+#define MGL_THUNK(sym)                                                                         \
+    static void mgl_impl_##sym(struct guest_regs *r);                                          \
+    MGL_SECTION static const struct hostsym_def mglsym_##sym = {"_" #sym, mgl_impl_##sym, 0, 0}; \
+    static void mgl_impl_##sym(__attribute__((unused)) struct guest_regs *r)
+extern bool mgl_enabled; // DXH_METAL=1
+
 #define GDATA_AS(id, symname, size, init)                                                      \
     HOSTSYM_SECTION static const struct hostsym_def hostsym_data_##id = {symname, NULL, size, init}
 
@@ -67,6 +76,8 @@ gaddr_t hostsym_lookup(const char *name);
 // A stub for a symbol nobody provides: aborts with the name when called.
 gaddr_t hostsym_missing_stub(const char *name);
 const char *thunk_name(uint32_t id);
+// The implementation a thunk had before a DXH_METAL replacement (or its own).
+thunk_fn thunk_original(uint32_t id);
 
 // Register a host function under a synthetic name at runtime (callbacks etc.).
 gaddr_t thunk_register_dynamic(const char *name, thunk_fn fn);

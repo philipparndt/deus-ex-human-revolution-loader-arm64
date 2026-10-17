@@ -1,0 +1,10 @@
+# Start to the main menu, take screenshots, quit (renderer bring-up).
+wait 15
+key return
+wait 20
+key return
+wait 20
+shot menu
+wait 10
+shot menu2
+quit
