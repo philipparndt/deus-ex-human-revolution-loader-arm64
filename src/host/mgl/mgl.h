@@ -67,10 +67,16 @@ struct mgl_shader {
     int state;               // SH_* (under the compile lock)
     bool urgent;             // a draw is waiting for it
     char *msl;               // source waiting for compilation
+    uint64_t msl_hash;       // key of the persistent batch cache
+    struct mgl_batch *batch; // cached batch that contains it (state SH_QUEUED until loaded)
+    int member;              // index in the batch
+    char fn_name[32];        // entry point: dx_vp / dx_fp, or s<i>::dx_?p_<i> in a batch
+    uint64_t queued_at;      // when it entered the compile queue
 };
 enum { SH_QUEUED = 1, SH_COMPILING, SH_DONE };
-bool mgl_shader_ready(struct mgl_shader *s); // compiles now or waits for a background compile
-struct mgl_shader *mgl_shader_for(const char *text, uint32_t len); // shared per program text
+struct mgl_shader *mgl_shader_for(const char *text, uint32_t len); // mgl_shaders.m
+bool mgl_shader_ready(struct mgl_shader *s); // false: not compiled yet (draw skipped)
+extern _Atomic uint64_t mgl_compile_ms, mgl_compile_shaders, mgl_compile_libs;
 
 struct mgl_prog {
     GLuint name;

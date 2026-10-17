@@ -217,6 +217,14 @@ static void mtl_upload(void) {
     }
 }
 
+// Fragment function with the alpha test off (function constant 0 = 7, GL_ALWAYS).
+static id<MTLFunction> fragment_function(id<MTLLibrary> lib) {
+    MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+    int v = 7;
+    [cv setConstantValue:&v type:MTLDataTypeInt atIndex:0];
+    return [lib newFunctionWithName:@"dx_fp" constantValues:cv error:nil];
+}
+
 static bool mtl_render(const char *msl, const struct arb_info *info, float *out, char *err, int errlen) {
     NSError *e = nil;
     MTLCompileOptions *o = [MTLCompileOptions new];
@@ -225,7 +233,7 @@ static bool mtl_render(const char *msl, const struct arb_info *info, float *out,
     if (!lib) { snprintf(err, errlen, "metal: %s", e.localizedDescription.UTF8String); return false; }
     MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
     pd.vertexFunction = mvp;
-    pd.fragmentFunction = [lib newFunctionWithName:@"dx_fp"];
+    pd.fragmentFunction = fragment_function(lib);
     pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA32Float;
     id<MTLRenderPipelineState> ps = [dev newRenderPipelineStateWithDescriptor:pd error:&e];
     if (!ps) { snprintf(err, errlen, "pipeline: %s", e.localizedDescription.UTF8String); return false; }
@@ -247,6 +255,8 @@ static bool mtl_render(const char *msl, const struct arb_info *info, float *out,
     [enc setVertexBytes:verts length:sizeof verts atIndex:0];
     [enc setFragmentBytes:locals length:sizeof locals atIndex:0];
     [enc setFragmentBytes:env length:sizeof env atIndex:1];
+    static const float alpha_ref[4];
+    [enc setFragmentBytes:alpha_ref length:sizeof alpha_ref atIndex:2];
     for (int u = 0; u < 16; u++) {
         switch (info->tex[u]) {
         case ARB_TEX_2D: [enc setFragmentTexture:m_t2d[u] atIndex:u], [enc setFragmentSamplerState:m_s2d atIndex:u]; break;
@@ -370,7 +380,7 @@ static bool mtl_render_vp(const char *vmsl, const struct arb_info *vinfo, int k,
     if (!fl) { snprintf(err, errlen, "metal fp: %s", e.localizedDescription.UTF8String); return false; }
     MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
     pd.vertexFunction = [vl newFunctionWithName:@"dx_vp"];
-    pd.fragmentFunction = [fl newFunctionWithName:@"dx_fp"];
+    pd.fragmentFunction = fragment_function(fl);
     pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA32Float;
     MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
     for (int a = 0; a < 16; a++) {
@@ -397,6 +407,10 @@ static bool mtl_render_vp(const char *vmsl, const struct arb_info *vinfo, int k,
     [enc setVertexBuffer:vb offset:0 atIndex:0];
     [enc setVertexBytes:locals length:sizeof locals atIndex:20];
     [enc setVertexBytes:env length:sizeof env atIndex:21];
+    static const float zero[1][4];
+    [enc setFragmentBytes:zero length:sizeof zero atIndex:0];
+    [enc setFragmentBytes:zero length:sizeof zero atIndex:1];
+    [enc setFragmentBytes:zero length:16 atIndex:2];
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:NV];
     [enc endEncoding];
     [cb commit];

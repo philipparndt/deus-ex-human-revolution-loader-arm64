@@ -180,11 +180,15 @@ struct pipe_key {
 };
 
 #define PIPE_SLOTS 16384
+// Pipelines are built asynchronously by Metal; until one is ready its draws are
+// skipped (DXH_METAL_WAIT=1: built synchronously). Slots are written by the
+// completion handlers, under pipe_lock.
 static struct pipe_slot {
     struct pipe_key key;
     __strong id<MTLRenderPipelineState> ps;
-    bool used;
+    bool used, pending, failed;
 } *pipes;
+static pthread_mutex_t pipe_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static uint64_t key_hash(const void *p, size_t n) {
     const uint8_t *b = p;
@@ -229,7 +233,7 @@ static id<MTLFunction> fragment_fn(struct mgl_shader *p, int alpha_func) {
         int v = alpha_func;
         [cv setConstantValue:&v type:MTLDataTypeInt atIndex:0];
         NSError *e = nil;
-        p->fn[alpha_func] = [p->lib newFunctionWithName:@"dx_fp" constantValues:cv error:&e];
+        p->fn[alpha_func] = [p->lib newFunctionWithName:@(p->fn_name) constantValues:cv error:&e];
         if (!p->fn[alpha_func]) LOGE("mgl: shader %u: %s", p->serial, e.localizedDescription.UTF8String);
     }
     return p->fn[alpha_func];
@@ -243,7 +247,7 @@ static id<MTLRenderPipelineState> pipeline(struct mgl_ctx *c, struct mgl_shader 
         struct pipe_slot *s = &pipes[(h + i) & (PIPE_SLOTS - 1)];
         if (!s->used) {
             MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
-            if (!vp->fn[0]) vp->fn[0] = [vp->lib newFunctionWithName:@"dx_vp"];
+            if (!vp->fn[0]) vp->fn[0] = [vp->lib newFunctionWithName:@(vp->fn_name)];
             pd.vertexFunction = vp->fn[0];
             pd.fragmentFunction = fragment_fn(fp, k->alpha_func);
             if (!pd.vertexFunction || !pd.fragmentFunction) return nil;
@@ -276,18 +280,42 @@ static id<MTLRenderPipelineState> pipeline(struct mgl_ctx *c, struct mgl_shader 
             pd.stencilAttachmentPixelFormat = (MTLPixelFormat)k->stencil_pf;
             pd.rasterSampleCount = k->samples;
             pd.alphaToCoverageEnabled = k->alpha_to_coverage;
-            NSError *e = nil;
-            id<MTLRenderPipelineState> ps = [mgl_dev newRenderPipelineStateWithDescriptor:pd error:&e];
-            if (!ps) {
-                LOGE("mgl: pipeline (shaders %u, %u): %s", vp->serial, fp->serial, e.localizedDescription.UTF8String);
-                return nil;
+            static int wait = -1;
+            if (wait < 0) wait = getenv("DXH_METAL_WAIT") ? atoi(getenv("DXH_METAL_WAIT")) : 0;
+            uint32_t vs = vp->serial, fs = fp->serial;
+            if (wait) {
+                NSError *e = nil;
+                id<MTLRenderPipelineState> ps = [mgl_dev newRenderPipelineStateWithDescriptor:pd error:&e];
+                if (!ps) LOGE("mgl: pipeline (shaders %u, %u): %s", vs, fs, e.localizedDescription.UTF8String);
+                pthread_mutex_lock(&pipe_lock);
+                s->key = *k;
+                s->ps = ps;
+                s->failed = !ps;
+                s->used = true;
+                pthread_mutex_unlock(&pipe_lock);
+                return ps;
             }
+            pthread_mutex_lock(&pipe_lock);
             s->key = *k;
-            s->ps = ps;
-            s->used = true;
+            s->used = s->pending = true;
+            pthread_mutex_unlock(&pipe_lock);
+            [mgl_dev newRenderPipelineStateWithDescriptor:pd
+                                        completionHandler:^(id<MTLRenderPipelineState> ps, NSError *e) {
+                                          if (!ps) LOGE("mgl: pipeline (shaders %u, %u): %s", vs, fs, e.localizedDescription.UTF8String);
+                                          pthread_mutex_lock(&pipe_lock);
+                                          s->ps = ps;
+                                          s->failed = !ps;
+                                          s->pending = false;
+                                          pthread_mutex_unlock(&pipe_lock);
+                                        }];
+            return nil;
+        }
+        if (!memcmp(&s->key, k, sizeof *k)) {
+            pthread_mutex_lock(&pipe_lock);
+            id<MTLRenderPipelineState> ps = s->ps;
+            pthread_mutex_unlock(&pipe_lock);
             return ps;
         }
-        if (!memcmp(&s->key, k, sizeof *k)) return s->ps;
     }
     LOGE("mgl: pipeline cache full");
     return nil;
@@ -960,6 +988,8 @@ MGL_THUNK(CGLFlushDrawable) {
                  (void *)c->cgl, (__bridge void *)c->layer, c->view_w, c->view_h, (int)c->fb_color.width,
                  (int)c->fb_color.height, mst.presents, mst.no_drawable, mst.draws, mst.passes, mst.clears, mst.ff, mst.skip_ff,
                  mst.skip_prog, mst.skip_target, mst.skip_vtx, mst.skip_pipe, mst.skip_scissor);
+            LOGI("mgl: compiles so far: %llu libraries, %llu shaders, %.1f s", (unsigned long long)mgl_compile_libs,
+                 (unsigned long long)mgl_compile_shaders, mgl_compile_ms / 1000.0);
             memset(&mst, 0, sizeof mst);
         }
         if (d) {

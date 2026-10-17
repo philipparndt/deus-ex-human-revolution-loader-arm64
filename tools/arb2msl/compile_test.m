@@ -23,6 +23,14 @@ static NSString *const generic_src =
      "vertex VOut gen_vp(uint vid [[vertex_id]]) { VOut o = {}; o.pos = float4(float(vid & 1), float(vid >> 1), 0, 1); return o; }\n"
      "fragment float4 gen_fp(VOut in [[stage_in]]) { return in.t0; }\n";
 
+// Fragment function with the alpha test off (function constant 0 = 7, GL_ALWAYS).
+static id<MTLFunction> fragment_function(id<MTLLibrary> lib) {
+    MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+    int v = 7;
+    [cv setConstantValue:&v type:MTLDataTypeInt atIndex:0];
+    return [lib newFunctionWithName:@"dx_fp" constantValues:cv error:nil];
+}
+
 struct result { int ok_translate, ok_compile, ok_pipeline; double t_compile, t_pipeline; char err[512]; };
 
 int main(int argc, char **argv) {
@@ -113,7 +121,7 @@ int main(int argc, char **argv) {
                     pd.vertexDescriptor = vd;
                 } else {
                     pd.vertexFunction = gvp;
-                    pd.fragmentFunction = [lib newFunctionWithName:@"dx_fp"];
+                    pd.fragmentFunction = fragment_function(lib);
                 }
                 if (archive) pd.binaryArchives = @[ archive ];
                 a = now_ms();
