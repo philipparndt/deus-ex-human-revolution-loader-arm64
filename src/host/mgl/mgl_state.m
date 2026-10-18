@@ -241,7 +241,16 @@ MGL_THUNK(glHint) {}
 MGL_THUNK(glClampColorARB) {}
 MGL_THUNK(glProvokingVertexEXT) {}
 MGL_THUNK(glGetError) { RET(0); }
-MGL_THUNK(glFlush) {}
+// GL guarantees that glFlush hands the context's commands to the GPU: they
+// complete in finite time, and only then are its changes to shared objects
+// (uploads, mipmaps, render-to-texture) visible to another context of the
+// share group. A command buffer that stays open here would also keep one of
+// the three in-flight slots (mgl_cmdbuf) until the context presents or
+// finishes. So the open command buffer is committed, without waiting.
+MGL_THUNK(glFlush) {
+    struct mgl_ctx *c = mgl_cur();
+    if (c->cb) mgl_submit(c, false);
+}
 MGL_THUNK(glFinish) { mgl_submit(mgl_cur(), true); }
 MGL_THUNK(glPolygonMode) {}
 MGL_THUNK(glPixelStoref) {}
