@@ -113,6 +113,36 @@ pub struct JitCtx {
     pub exit_reason: u32,     // 112
     pub pad: u32,             // 116
     pub ibtc: *mut IbEntry,   // 120: indirect branch target cache of the running Jit
+    pub ras: usize,           // 128: top of the return address stack of the running Jit (RasEntry)
+}
+
+/// Return address stack (see Translator::ras_push / ras_ret): a guest call
+/// pushes (return eip, esp after the push, host address of its landing pad,
+/// which continues at the return eip); a ret whose target and esp match the
+/// top entry returns there with `ret`, so the host's return predictor pairs it
+/// with the `bl` of the call. A ring of RAS_SIZE entries aligned to its size:
+/// the top pointer wraps by replacing its low bits. Entries of frames deeper
+/// than the returning one (esp below it: longjmp, a call that never returned,
+/// host-handled calls) are dropped at the next ret; any other mismatch takes
+/// the indirect branch cache. Only the guest eip decides where execution
+/// continues, so a stale entry costs a prediction, never correctness.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RasEntry {
+    eip: u32,
+    esp: u32,
+    code: usize,
+}
+const RAS_SIZE: usize = 64;
+const RAS_BITS: u32 = 10; // log2(RAS_SIZE * 16)
+#[repr(C, align(1024))]
+struct RasRing([RasEntry; RAS_SIZE]);
+const _: () = assert!(std::mem::size_of::<RasRing>() == 1 << RAS_BITS);
+
+/// DXCPU_RAS=0: returns only through the indirect branch cache.
+fn ras_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DXCPU_RAS").map(|v| v != "0").unwrap_or(true)) && !verify_on()
 }
 
 /// Indirect branch target cache entry: guest eip -> translated block (see exit_indirect).
@@ -145,6 +175,7 @@ const OFF_HELPER_FLAGS: u32 = 80;
 const OFF_HELPER_COND: u32 = 88;
 const OFF_STATE: u32 = 96;
 const OFF_IBTC: u32 = 120;
+const OFF_RAS: u32 = 128;
 
 impl JitCtx {
     pub fn new(state: *mut CpuState, engine: *mut Engine) -> Self {
@@ -167,6 +198,7 @@ impl JitCtx {
             exit_reason: 0,
             pad: 0,
             ibtc: std::ptr::null_mut(),
+            ras: 0,
         }
     }
 
@@ -484,6 +516,9 @@ pub struct Jit {
     ibtc: Box<[IbEntry]>,
     /// Body length (words) of the last translated block (see translate_words).
     last_body: usize,
+    /// Return address stack and its top (read and written by translated code via ctx.ras).
+    ras: Box<RasRing>,
+    ras_sp: usize,
 }
 
 const BUF_SIZE: usize = 64 << 20;
@@ -540,6 +575,8 @@ impl Jit {
             fp_ok,
             ibtc: vec![IbEntry { eip: u32::MAX, pad: 0, code: 0 }; IBTC_SIZE].into_boxed_slice(),
             last_body: 0,
+            ras: Box::new(RasRing([RasEntry { eip: u32::MAX, esp: u32::MAX, code: 0 }; RAS_SIZE])),
+            ras_sp: 0,
         }
     }
 
@@ -578,7 +615,13 @@ impl Jit {
             code
         };
         ctx.ibtc = self.ibtc.as_mut_ptr();
-        (self.enter)(ctx as *mut JitCtx, code)
+        if self.ras_sp == 0 {
+            self.ras_sp = self.ras.0.as_ptr() as usize;
+        }
+        ctx.ras = self.ras_sp;
+        let r = (self.enter)(ctx as *mut JitCtx, code);
+        self.ras_sp = ctx.ras;
+        r
     }
 
     /// Translate the block at `eip` without running it and return its code
@@ -610,6 +653,7 @@ impl Jit {
         }
         let start = self.buf.next_addr();
         let mut t = Translator::new(start, self.exit_addr, self.fp_ok);
+        t.stubs = (self.stub_lo, self.stub_hi);
         let self_loop = insns.last().is_some_and(|l| {
             matches!(l.flow_control(), FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch)
                 && l.op0_kind() == OpKind::NearBranch32
@@ -705,7 +749,9 @@ impl Jit {
 
     fn link(&mut self, at: *mut u32, target: *const u8) {
         let off = (target as isize - at as isize) / 4;
-        self.buf.patch(at, 0x1400_0000 | ((off as u32) & 0x03ff_ffff));
+        // b or bl (calls, see Translator::ras_push): keep the opcode
+        let op = unsafe { at.read() } & 0xfc00_0000;
+        self.buf.patch(at, op | ((off as u32) & 0x03ff_ffff));
     }
 }
 
@@ -1063,6 +1109,10 @@ struct Translator {
     /// Self-looping block: (code position after the prologue, xmm registers kept
     /// cached across the back edge).
     loop_head: Option<(usize, u8)>,
+    /// Calls and returns use the return address stack (ras_on).
+    ras: bool,
+    /// Guest stub range [lo, hi): host calls, never translated.
+    stubs: (u32, u32),
 }
 
 /// Host register holding the 32-bit guest register that contains `r`
@@ -1104,6 +1154,8 @@ impl Translator {
             fc_cf: false,
             block_eip: 0,
             loop_head: None,
+            ras: ras_on(),
+            stubs: (0, 0),
         }
     }
 
@@ -1973,23 +2025,90 @@ impl Translator {
     /// Exit with the guest eip in register `r`.
     fn exit_indirect(&mut self, r: u32) {
         self.xmm_writeback();
+        let miss = self.ibtc_lookup(r, false);
+        self.a.bind(miss);
+        self.exit_miss(r);
+    }
+
+    /// Inline lookup of the guest eip in register `r` in the indirect branch
+    /// target cache; a hit enters the block directly (same entry state as a
+    /// linked direct exit), with blr for a call (see ras_push). Returns the
+    /// branch taken on a miss. Uses T1-T3.
+    fn ibtc_lookup(&mut self, r: u32, call: bool) -> Fixup {
         debug_assert!(r != T1 && r != T2 && r != T3);
-        // Inline lookup in the indirect branch target cache; a hit enters the
-        // block directly (same entry state as a linked direct exit).
         self.a.eor_w_lsr(T1, r, r, 11);
         // ubfiz w1, w1, #4, #IBTC_BITS: entry offset (16-byte entries)
         self.a.emit(0x5300_0000 | (28 << 16) | ((IBTC_BITS - 1) << 10) | (T1 << 5) | T1);
         self.a.ldr_imm(3, T2, CTX, OFF_IBTC);
         self.a.add_x(T2, T2, T1);
         // ldp x3, x2, [x2]: eip (low word of x3) and code together
-        self.a.emit(0xa940_0000 | (T2 << 10) | (T2 << 5) | T3);
+        self.a.ldp_x(T3, T2, T2);
         self.a.cmp_w(T3, r);
         let miss = self.a.bcond_fixup(Cond::Ne);
-        self.a.br(T2);
-        self.a.bind(miss);
+        if call { self.a.blr(T2) } else { self.a.br(T2) }
+        miss
+    }
+
+    /// Leave to the dispatcher with the guest eip in register `r`.
+    fn exit_miss(&mut self, r: u32) {
         self.a.str_imm(2, r, CTX, OFF_EIP);
         self.a.mov_w_imm(0, EXIT_DISPATCH);
         self.b_exit();
+    }
+
+    /// Push (return eip in T0, guest esp, landing pad) onto the return address
+    /// stack (see RasEntry). Returns the adr fixup to bind at the landing pad,
+    /// which must directly follow the call's bl / blr. Uses T1, TD.
+    fn ras_push(&mut self) -> Fixup {
+        self.a.ldr_imm(3, T1, CTX, OFF_RAS);
+        self.a.add_w_imm(TD, T1, 16);
+        self.a.bfxil_x_low(T1, TD, RAS_BITS);
+        self.a.str_imm(3, T1, CTX, OFF_RAS);
+        self.a.stp_w(T0, G[ESP], T1, 0);
+        let adr = self.a.adr_fixup(TD);
+        self.a.str_imm(3, TD, T1, 8);
+        adr
+    }
+
+    /// Return to the guest eip in register `r` (esp already advanced by `n`):
+    /// through the top of the return address stack if it matches, else after
+    /// dropping entries of deeper frames, through the indirect branch cache.
+    /// Uses T0-T4, TD, TA.
+    fn ras_ret(&mut self, r: u32, n: u32) {
+        self.a.ldr_imm(3, T1, CTX, OFF_RAS);
+        self.a.sub_w_imm(T0, G[ESP], n); // esp at the ret = esp after the call's push
+        self.a.orr_x_lsl(T4, r, T0, 32); // expected entry: eip | esp << 32 (r is zero-extended)
+        self.a.ldp_x(T3, T2, T1);
+        self.a.cmp_x(T3, T4);
+        let miss = self.a.bcond_fixup(Cond::Ne);
+        let hit = self.a.pos();
+        self.a.sub_w_imm(TD, T1, 16);
+        self.a.bfxil_x_low(T1, TD, RAS_BITS);
+        self.a.str_imm(3, T1, CTX, OFF_RAS);
+        self.a.ret_x(T2);
+        self.a.bind(miss);
+        self.a.mov_w_imm(TA, RAS_SIZE as u32 - 1);
+        let again = self.a.pos();
+        self.a.lsr_x_imm(TD, T3, 32);
+        self.a.cmp_w(TD, T0);
+        let keep = self.a.bcond_fixup(Cond::Hs); // not a deeper frame's entry: keep it
+        // drop it for good (after a wrap of the ring it would be met again)
+        self.a.mov_w_imm(TD, u32::MAX);
+        self.a.str_imm(2, TD, T1, 4);
+        self.a.sub_w_imm(TD, T1, 16);
+        self.a.bfxil_x_low(T1, TD, RAS_BITS);
+        self.a.ldp_x(T3, T2, T1);
+        self.a.cmp_x(T3, T4);
+        let f = self.a.bcond_fixup(Cond::Eq);
+        self.a.patch(f, hit);
+        self.a.subs_w_imm(TA, TA, 1);
+        let f = self.a.bcond_fixup(Cond::Ne);
+        self.a.patch(f, again);
+        self.a.bind(keep);
+        self.a.str_imm(3, T1, CTX, OFF_RAS);
+        let miss = self.ibtc_lookup(r, false);
+        self.a.bind(miss);
+        self.exit_miss(r);
     }
 
     // --- operands ------------------------------------------------------------------------------
@@ -2944,9 +3063,7 @@ impl Translator {
                 return false;
             }
             Call => {
-                if insn.op0_kind() == OpKind::NearBranch32 {
-                    self.a.mov_w_imm(T5, insn.near_branch32());
-                } else {
+                if insn.op0_kind() != OpKind::NearBranch32 {
                     self.load(insn, 0, T5);
                 }
                 self.a.mov_w_imm(T0, insn.next_ip32());
@@ -2954,7 +3071,33 @@ impl Translator {
                 self.a.sub_w_imm(esp, esp, 4);
                 self.a.str_uxtw(2, T0, BASE, esp);
                 self.flush_flags();
-                if insn.op0_kind() == OpKind::NearBranch32 {
+                let direct = insn.op0_kind() == OpKind::NearBranch32;
+                let to_stub = direct && insn.near_branch32() >= self.stubs.0 && insn.near_branch32() < self.stubs.1;
+                if self.ras && !to_stub {
+                    // bl / blr to the callee, return address stack entry for the
+                    // landing pad after it (continues at the return address)
+                    self.xmm_writeback();
+                    self.xdirty = 0;
+                    let adr = self.ras_push();
+                    let miss = if direct {
+                        let target = insn.near_branch32();
+                        let pos = self.a.pos();
+                        let f = self.a.bl_fixup();
+                        self.exits.push((pos, target));
+                        self.exit_stubs.push((f, target));
+                        None
+                    } else {
+                        Some(self.ibtc_lookup(T5, true))
+                    };
+                    // landing pad: entered like a block (from ras_ret)
+                    self.a.bind(adr);
+                    (self.xvalid, self.xbase, self.nzcv, self.dirty, self.pend) = (0, false, None, false, None);
+                    self.exit_direct(insn.next_ip32());
+                    if let Some(miss) = miss {
+                        self.a.bind(miss);
+                        self.exit_miss(T5);
+                    }
+                } else if direct {
                     self.exit_direct(insn.near_branch32());
                 } else {
                     self.exit_indirect(T5);
@@ -2972,7 +3115,12 @@ impl Translator {
                     self.a.add_w(esp, esp, T0);
                 }
                 self.flush_flags();
-                self.exit_indirect(T5);
+                if self.ras && n < 4096 {
+                    self.xmm_writeback();
+                    self.ras_ret(T5, n);
+                } else {
+                    self.exit_indirect(T5);
+                }
                 return false;
             }
             _ => return self.fallback(insn),

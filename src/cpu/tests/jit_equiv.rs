@@ -654,3 +654,94 @@ fn dependent_load_chains() {
     }
 }
 
+/// Calls and returns through the return address stack (jit::RasEntry): nested
+/// and deep recursion (more frames than the ring holds), `ret imm16`, a
+/// changed return address, a call that never returns (call/pop), frames
+/// skipped by resetting esp (longjmp) and indirect calls.
+#[test]
+fn return_address_stack() {
+    let code = asm(|a| {
+        let mut f = a.create_label();
+        let mut rec = a.create_label();
+        let mut rec_done = a.create_label();
+        let mut skip = a.create_label();
+        let mut getpc = a.create_label();
+        let mut here = a.create_label();
+        let mut deep = a.create_label();
+        let mut deep2 = a.create_label();
+        let mut after_jmp = a.create_label();
+        let mut end = a.create_label();
+        a.mov(esi, 0)?;
+        a.call(f)?;
+        a.call(f)?;
+        // recursion 100 deep
+        a.mov(ecx, 100)?;
+        a.call(rec)?;
+        // ret imm16
+        a.push(7)?;
+        a.push(9)?;
+        a.call(skip)?;
+        // changed return address: continues at `other`
+        a.call(getpc)?;
+        a.add(esi, 1000)?;
+        a.add(esi, 3)?;
+        // call/pop: a call that never returns
+        a.call(here)?;
+        a.set_label(&mut here)?;
+        a.pop(eax)?;
+        a.call(f)?;
+        // longjmp: esp saved, frames abandoned three deep
+        a.mov(ebp, esp)?;
+        a.call(deep)?;
+        a.set_label(&mut after_jmp)?;
+        a.call(f)?;
+        a.call(f)?;
+        // indirect calls through a register and through memory
+        a.mov(eax, dword_ptr(ebx))?;
+        a.call(eax)?;
+        a.call(dword_ptr(ebx))?;
+        a.jmp(end)?;
+
+        a.set_label(&mut f)?;
+        a.add(esi, 1)?;
+        a.ret()?;
+
+        a.set_label(&mut rec)?;
+        a.dec(ecx)?;
+        a.je(rec_done)?;
+        a.push(ecx)?;
+        a.call(rec)?;
+        a.pop(ecx)?;
+        a.set_label(&mut rec_done)?;
+        a.add(esi, ecx)?;
+        a.ret()?;
+
+        a.set_label(&mut skip)?;
+        a.mov(eax, dword_ptr(esp + 4))?;
+        a.add(esi, eax)?;
+        a.ret_1(8)?;
+
+        a.set_label(&mut getpc)?;
+        a.add(dword_ptr(esp), 6)?; // skip `add esi, 1000` (6 bytes)
+        a.ret()?;
+
+        a.set_label(&mut deep)?;
+        a.call(deep2)?;
+        a.add(esi, 5000)?;
+        a.ret()?;
+        a.set_label(&mut deep2)?;
+        a.call(f)?;
+        a.mov(esp, ebp)?;
+        a.jmp(after_jmp)?;
+
+        a.set_label(&mut end)?;
+        a.add(esi, 100)
+    });
+    // the indirect calls go to `f`, the first `add esi, 1; ret`
+    let f_off = code.windows(4).position(|w| w == [0x83, 0xc6, 0x01, 0xc3]).expect("f") as u32;
+    let mut st = state();
+    st.gpr[EBX] = DATA;
+    let out = check("return address stack", &code, &st, &(CODE + f_off).to_le_bytes(), flags::ARITH);
+    assert_eq!(out.gpr[ESP], STACK);
+    assert_eq!(out.gpr[ESI], 2 + 4950 + 9 + 3 + 1 + 1 + 2 + 2 + 100);
+}

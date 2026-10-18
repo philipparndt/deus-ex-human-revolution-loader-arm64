@@ -373,6 +373,30 @@ impl Asm {
     pub fn ret(&mut self) {
         self.emit(0xd65f_03c0);
     }
+    /// ret xn (a return as far as branch prediction is concerned)
+    pub fn ret_x(&mut self, xn: u32) {
+        self.emit(0xd65f_0000 | (xn << 5));
+    }
+    /// bl to a label (patched with bind/patch like b_fixup)
+    pub fn bl_fixup(&mut self) -> Fixup {
+        let f = Fixup { pos: self.pos(), kind: 0 };
+        self.emit(0x9400_0000);
+        f
+    }
+    /// adr xd, label (word-aligned target, +-1 MB)
+    pub fn adr_fixup(&mut self, rd: u32) -> Fixup {
+        self.emit_fixup19(0x1000_0000 | rd)
+    }
+    pub fn ldp_x(&mut self, rt: u32, rt2: u32, xn: u32) {
+        self.emit(0xa940_0000 | (rt2 << 10) | (xn << 5) | rt);
+    }
+    pub fn cmp_x(&mut self, xn: u32, xm: u32) {
+        self.emit(0xeb00_0000 | (xm << 16) | (xn << 5) | 31);
+    }
+    /// bfxil xd, xn, #0, #width: low `width` bits of xd from xn
+    pub fn bfxil_x_low(&mut self, rd: u32, rn: u32, width: u32) {
+        self.emit(0xb340_0000 | ((width - 1) << 10) | (rn << 5) | rd);
+    }
 
     // --- system --------------------------------------------------------------------------------------
     pub fn mrs_nzcv(&mut self, xt: u32) {
