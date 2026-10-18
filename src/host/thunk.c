@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "spikes.h"
+#include "stall.h"
 #include "strmap.h"
 
 #include <mach-o/getsect.h>
@@ -106,6 +107,7 @@ void thunks_init(void) {
     LOGI("thunks: %zu functions, %zu data symbols", nfn, ndata);
     if (mgl_enabled) LOGI("mgl: Metal renderer, %zu of %zu replacements bound", nmgl, nm);
     spikes_init();
+    stall_init();
 }
 
 gaddr_t hostsym_lookup(const char *name) {
@@ -303,6 +305,7 @@ void host_dispatch(struct guest_regs *r) {
             if (gl_inventory) gl_inventory_note(id, r);
             if (id == trace_id) trace_note(id, r);
             if (spikes_on) spikes_thunk_enter(id, r);
+            if (atomic_load_explicit(&stall_capturing, memory_order_relaxed)) stall_capture_call(id, r);
             thunks[id].fn(r);
             if (spikes_on) spikes_thunk_exit();
             atomic_fetch_add_explicit(&thunk_ticks[id], mach_absolute_time() - t0, memory_order_relaxed);
@@ -323,6 +326,7 @@ void host_dispatch(struct guest_regs *r) {
     LOGT("-> %s(%#x, %#x, %#x, %#x) ret=%#x", thunks[id].name, gread32(r->esp + 4), gread32(r->esp + 8),
          gread32(r->esp + 12), gread32(r->esp + 16), gread32(r->esp));
     if (spikes_on) spikes_thunk_enter(id, r);
+    if (__builtin_expect(atomic_load_explicit(&stall_capturing, memory_order_relaxed), 0)) stall_capture_call(id, r);
     thunks[id].fn(r);
     if (spikes_on) spikes_thunk_exit();
 }

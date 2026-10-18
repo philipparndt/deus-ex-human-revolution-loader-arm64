@@ -191,6 +191,7 @@ struct mgl_ctx {
 
     // Metal command stream
     __strong id<MTLCommandBuffer> cb;
+    uint64_t cb_since;        // when cb was created (stall diagnostics)
     __strong id<MTLRenderCommandEncoder> enc;
     struct mgl_target cur;    // target of enc
     bool enc_drawn;           // enc has draws
@@ -214,7 +215,9 @@ extern uint64_t mgl_serial;                // serial of the command buffer being
 extern _Atomic uint64_t mgl_completed;     // highest completed command buffer serial
 
 struct mgl_ctx *mgl_cur(void);
+struct mgl_ctx *mgl_ctx_list(void); // all contexts (never freed), linked by next
 void mgl_init(void);
+void mgl_diag_log(void);            // renderer state for the stall watchdog (stall.c)
 
 struct mgl_tex *mgl_tex_get(GLuint name, bool create);
 struct mgl_buf *mgl_buf_get(GLuint name, bool create);

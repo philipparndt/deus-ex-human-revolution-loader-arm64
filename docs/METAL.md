@@ -125,6 +125,18 @@ CAMetalLayer drawable in the game window and commits the frame.
 
 **Sync.** `glFinish`, `APPLE_fence`, `glReadPixels` wait for the relevant
 command buffer. CGL locks become no-ops (single encoder thread).
+`glFlush` commits the context's open command buffer without waiting (GL's
+guarantee that flushed commands complete, and the precondition for other
+contexts of the share group to see the changes).
+
+**Stall watchdog** (`src/host/stall.c`, `DXH_STALL=<s>`, default 5, 0 = off):
+a 160x90 thumbnail of the presented image is compared a few times per second;
+when it stays the same for the threshold while frames are presented (a frozen
+picture: the game renders, its simulation waits), the log gets a `stall:`
+report: the renderer's state, every guest thread's host call and guest frames,
+and 2 s of host calls of all guest threads aggregated by guest call stack
+(what WinMain polls). `kill -INFO <pid>` (Ctrl-T in the terminal) logs the
+same report on demand.
 
 ## Milestones
 

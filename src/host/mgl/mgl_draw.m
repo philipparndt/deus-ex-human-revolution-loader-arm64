@@ -3,6 +3,7 @@
 
 #include "gmem.h"
 #include "spikes.h"
+#include "stall.h"
 
 #include <AppKit/AppKit.h>
 #include <OpenGL/gl.h>
@@ -20,18 +21,23 @@ static struct {
 #define STAT(x) (mst.x++)
 _Atomic uint64_t mgl_completed;
 static dispatch_semaphore_t inflight;
+static _Atomic int in_flight;    // command buffers created and not completed (stall diagnostics)
+static char last_stats[512];     // the last per-second stats line (stall diagnostics)
 
 // --- command buffers -------------------------------------------------------------------------
 id<MTLCommandBuffer> mgl_cmdbuf(struct mgl_ctx *c) {
     if (!c->cb) {
         if (!inflight) inflight = dispatch_semaphore_create(3);
         dispatch_semaphore_wait(inflight, DISPATCH_TIME_FOREVER);
+        atomic_fetch_add(&in_flight, 1);
         c->cb = [mgl_queue commandBuffer];
+        c->cb_since = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         uint64_t serial = mgl_serial;
         [c->cb addCompletedHandler:^(id<MTLCommandBuffer> cb) {
           uint64_t cur = atomic_load(&mgl_completed);
           while (cur < serial && !atomic_compare_exchange_weak(&mgl_completed, &cur, serial)) {}
           if (cb.error) LOGE("mgl: command buffer %llu failed: %s", serial, cb.error.localizedDescription.UTF8String);
+          atomic_fetch_sub(&in_flight, 1);
           dispatch_semaphore_signal(inflight);
         }];
     }
@@ -1187,6 +1193,72 @@ static void dshot_capture(struct mgl_ctx *c, id<MTLTexture> t, struct dshot *req
     dispatch_semaphore_signal(req->done);
 }
 
+// Stall watchdog (stall.c): a few times per second a thumbnail of the default
+// framebuffer is compared with the previous one, once the GPU is done with it.
+#define THUMB_W 160
+#define THUMB_H 90
+static void picture_sample(struct mgl_ctx *c) {
+    static id<MTLTexture> thumb;
+    static _Atomic bool busy;
+    static uint64_t last;
+    static uint8_t prev[THUMB_W * THUMB_H * 4];
+    static bool have_prev;
+    if (!stall_enabled() || !c->fb_color || atomic_load(&busy)) return;
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (now - last < 250000000ull) return;
+    last = now;
+    if (!thumb) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:THUMB_W height:THUMB_H mipmapped:NO];
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        td.storageMode = MTLStorageModeShared;
+        thumb = [mgl_dev newTextureWithDescriptor:td];
+        if (!thumb) return;
+    }
+    atomic_store(&busy, true);
+    float sr[4] = {0, 0, 1, 1};
+    int dr[4] = {0, 0, THUMB_W, THUMB_H};
+    mgl_blit_quad(c, c->fb_color, 0, sr, thumb, dr, true, false);
+    id<MTLTexture> t = thumb;
+    [mgl_cmdbuf(c) addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+      static uint8_t px[THUMB_W * THUMB_H * 4];
+      [t getBytes:px bytesPerRow:THUMB_W * 4 fromRegion:MTLRegionMake2D(0, 0, THUMB_W, THUMB_H) mipmapLevel:0];
+      int maxd = 0;
+      for (size_t i = 0; i < sizeof px; i++) {
+          int d = px[i] - prev[i];
+          if (d < 0) d = -d;
+          if (d > maxd) maxd = d;
+      }
+      bool changed = !have_prev || maxd > 2; // a few levels: dithering or GPU float noise is not motion
+      memcpy(prev, px, sizeof px);
+      have_prev = true;
+      stall_picture(changed);
+      atomic_store(&busy, false);
+    }];
+}
+
+// Stall watchdog report: what the renderer is doing (read without locks, the
+// numbers may be a moment apart).
+void mgl_diag_log(void) {
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    for (struct mgl_ctx *c = mgl_ctx_list(); c; c = c->next) {
+        char cb[64] = "none";
+        if (c->cb) snprintf(cb, sizeof cb, "open for %.1f ms", (now - c->cb_since) / 1e6);
+        LOGE("stall: mgl ctx %p: command buffer %s, encoder %s, pending clear %s, draw fbo %u, read fbo %u", (void *)c->cgl,
+             cb, c->enc ? "open" : "none", c->pending_clear.on ? "yes" : "no", c->draw_fbo, c->read_fbo);
+    }
+    int building = 0;
+    pthread_mutex_lock(&pipe_lock);
+    for (uint32_t i = 0; pipes && i < PIPE_SLOTS; i++)
+        if (pipes[i].used && pipes[i].pending) building++;
+    pthread_mutex_unlock(&pipe_lock);
+    LOGE("stall: mgl serial %llu, completed %llu, command buffers in flight %d (of 3), pipelines being built %d, "
+         "recorded pipelines left %d",
+         (unsigned long long)mgl_serial, (unsigned long long)atomic_load(&mgl_completed), atomic_load(&in_flight), building,
+         atomic_load(&warm_n));
+    LOGE("stall: mgl last second: %s", last_stats);
+}
+
 extern void gl_frame_presented(uint64_t flush_ns); // gl_cgl.c: fps statistics, frame counter
 struct glshot;
 extern struct glshot *gl_shot_take(void);
@@ -1227,15 +1299,18 @@ MGL_THUNK(CGLFlushDrawable) {
         uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         if (now - last > 1000000000ull) {
             last = now;
-            LOGI("mgl: ctx %p layer %p view %dx%d fb %dx%d: %u presents (%u without drawable), %u draws, %u passes, %u "
-                 "clears, %u fixed-function; skipped: %u fixed-function, %u program, %u target, %u vertex, %u pipeline, %u scissor",
-                 (void *)c->cgl, (__bridge void *)c->layer, c->view_w, c->view_h, (int)c->fb_color.width,
-                 (int)c->fb_color.height, mst.presents, mst.no_drawable, mst.draws, mst.passes, mst.clears, mst.ff, mst.skip_ff,
-                 mst.skip_prog, mst.skip_target, mst.skip_vtx, mst.skip_pipe, mst.skip_scissor);
+            snprintf(last_stats, sizeof last_stats,
+                     "ctx %p layer %p view %dx%d fb %dx%d: %u presents (%u without drawable), %u draws, %u passes, %u "
+                     "clears, %u fixed-function; skipped: %u fixed-function, %u program, %u target, %u vertex, %u pipeline, %u scissor",
+                     (void *)c->cgl, (__bridge void *)c->layer, c->view_w, c->view_h, (int)c->fb_color.width,
+                     (int)c->fb_color.height, mst.presents, mst.no_drawable, mst.draws, mst.passes, mst.clears, mst.ff,
+                     mst.skip_ff, mst.skip_prog, mst.skip_target, mst.skip_vtx, mst.skip_pipe, mst.skip_scissor);
+            LOGI("mgl: %s", last_stats);
             LOGI("mgl: compiles so far: %llu libraries, %llu shaders, %.1f s", (unsigned long long)mgl_compile_libs,
                  (unsigned long long)mgl_compile_shaders, mgl_compile_ms / 1000.0);
             memset(&mst, 0, sizeof mst);
         }
+        picture_sample(c);
         if (d) {
             float sr[4] = {0, 0, 1, 1};
             int fw = (int)c->fb_color.width, fh = (int)c->fb_color.height, dr[4];

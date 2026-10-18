@@ -71,6 +71,13 @@ struct mgl_ctx *mgl_cur(void) {
     return c;
 }
 
+struct mgl_ctx *mgl_ctx_list(void) {
+    pthread_mutex_lock(&ctx_lock);
+    struct mgl_ctx *c = ctxs;
+    pthread_mutex_unlock(&ctx_lock);
+    return c;
+}
+
 struct mgl_ctx *mgl_ctx_for(CGLContextObj g) {
     pthread_mutex_lock(&ctx_lock);
     struct mgl_ctx *c = ctxs;
