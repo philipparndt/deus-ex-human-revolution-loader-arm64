@@ -153,7 +153,7 @@ run: native-dxcpu
 # to log again.
 HR_PREFS ?= $(HOME)/Library/Application Support/Feral Interactive/Deus Ex Human Revolution - Directors Cut/Preferences Data
 run-metal: native-dxcpu
-	-@[ -f "$(HR_PREFS)" ] && sed -i '' 's/"PrewarmShaderLogDisabled" type="integer">0/"PrewarmShaderLogDisabled" type="integer">1/' "$(HR_PREFS)"
+	@[ ! -f "$(HR_PREFS)" ] || { sed -i.bak 's/"PrewarmShaderLogDisabled" type="integer">0/"PrewarmShaderLogDisabled" type="integer">1/' "$(HR_PREFS)" && rm -f "$(HR_PREFS).bak"; }
 	DXH_METAL=1 DXH_STEAM=$(STEAM) $(DXCPU_DIR)/dxhost "$(HR_APP)"
 
 # Compile every shader program the Metal renderer has seen in earlier runs (and the
