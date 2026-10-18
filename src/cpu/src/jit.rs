@@ -350,7 +350,7 @@ pub fn code_changed(addr: u32, len: u32) -> bool {
 /// bot: 4 crashes in 8 loads without, 0 in 8 with, at ~11% lower frame rate).
 /// ARM may reorder plain loads and stores; x86 only lets a later load pass an
 /// earlier store. Loads get dmb ishld after them (unless the next instruction
-/// loads from an address computed from the loaded value: load_feeds_next_load),
+/// loads from an address computed from the loaded value: load_feeds_later_load),
 /// stores are store-releases (stlr; dmb ishst + str for 16-byte vectors and
 /// stores that cross a 16-byte boundary), stack accesses excepted (see
 /// Translator::ea). The interpreter fences with dmb ishld / dmb ishst (mem.rs).
@@ -647,7 +647,7 @@ impl Jit {
                 insn_pos.push((t.a.pos() as u32, insn.ip32()));
             }
             let live = flags_live_after(&insns, i);
-            t.ld_dep_next = t.tso && load_feeds_next_load(insn, insns.get(i + 1));
+            t.ld_dep_next = t.tso && load_feeds_later_load(&insns, i);
             t.seg_checks = seg_checks[i];
             t.defer_flags = i + 2 == insns.len() && insns[i + 1].flow_control() == FlowControl::ConditionalBranch;
             let cont = t.insn(insn, live);
@@ -806,16 +806,18 @@ fn flags_live_after(insns: &[Instruction], i: usize) -> bool {
     }
 }
 
-/// TSO: may the barrier after the load of `a` be left out because `b`, the
-/// next instruction, loads from an address computed from the register `a`
-/// loaded? An address dependency orders two loads on ARM (no barrier needed
-/// between them), and the barrier after b's load then orders both before
-/// everything later; nothing accesses memory in between. Only plain moves
-/// whose translation is exactly "load, barrier" qualify (no prefixes, which
-/// could send them to the interpreter).
-fn load_feeds_next_load(a: &Instruction, b: Option<&Instruction>) -> bool {
+/// TSO: may the barrier after the load of insns[i] be left out because a later
+/// instruction of the block, before any other memory access, loads from an
+/// address computed from the value loaded? An address dependency orders two
+/// loads on ARM (no barrier needed between them), and the barrier after the
+/// later load then orders both before everything later. The register the
+/// first load wrote is followed through simple register-only instructions in
+/// between (`dep_through`; anything else ends the search). Only plain moves
+/// whose translation is exactly "load, barrier" qualify as the first load (no
+/// prefixes, which could send them to the interpreter).
+fn load_feeds_later_load(insns: &[Instruction], i: usize) -> bool {
     use Mnemonic::*;
-    let Some(b) = b else { return false };
+    let a = &insns[i];
     let plain = |i: &Instruction| {
         i.op_count() == 2
             && i.op0_kind() == OpKind::Register
@@ -826,22 +828,116 @@ fn load_feeds_next_load(a: &Instruction, b: Option<&Instruction>) -> bool {
             && !i.has_repne_prefix()
             && !jit_off_mnemonic(i.mnemonic())
     };
-    if jit_off() != 0 || !plain(a) || !plain(b) || !matches!(a.mnemonic(), Mov | Movzx | Movsx) {
+    if jit_off() != 0 || !plain(a) || !matches!(a.mnemonic(), Mov | Movzx | Movsx) {
         return false;
     }
     let r = a.op0_register();
     if r.size() != 4 || !is_gpr(r) || r == Register::ESP {
         return false;
     }
-    let b_ok = match b.mnemonic() {
-        Mov | Movzx | Movsx => is_gpr(b.op0_register()),
-        Movaps | Movups | Movapd | Movupd | Movdqa | Movdqu | Movss | Movsd => b.op0_register().is_xmm(),
-        _ => false,
+    // guest registers (bit = gpr index) whose value depends on the load
+    let mut dep: u8 = 1 << interp::gpr_index(r);
+    for b in insns.iter().skip(i + 1).take(8) {
+        let mem = (0..b.op_count()).any(|k| b.op_kind(k) == OpKind::Memory) && b.mnemonic() != Lea;
+        if !mem {
+            match dep_through(b, dep) {
+                Some(d) if d != 0 => {
+                    dep = d;
+                    continue;
+                }
+                _ => return false,
+            }
+        }
+        let b_ok = match b.mnemonic() {
+            Mov | Movzx | Movsx if plain(b) => is_gpr(b.op0_register()),
+            Movaps | Movups | Movapd | Movupd | Movdqa | Movdqu | Movss | Movsd if plain(b) => b.op0_register().is_xmm(),
+            // integer ALU ops with a memory operand: their first access is the load
+            // of it (Translator::insn_inner, generic path), with a barrier after it
+            Add | Sub | Cmp | And | Or | Xor | Test => alu_mem_plain(b) && matches!(interp::op_size(b, 0), 1 | 2 | 4),
+            // call / jmp / push through memory (vtable calls): the load of the
+            // operand comes first, the stack push after it
+            Call | Jmp | Push => {
+                b.op_count() == 1
+                    && b.op0_kind() == OpKind::Memory
+                    && b.memory_size().size() == 4
+                    && b.segment_prefix() == Register::None
+                    && !b.has_lock_prefix()
+                    && !b.has_rep_prefix()
+                    && !b.has_repe_prefix()
+                    && !b.has_repne_prefix()
+                    && !jit_off_mnemonic(b.mnemonic())
+            }
+            _ => false,
+        };
+        let (base, index) = (b.memory_base(), b.memory_index());
+        // b's load must get its own barrier: not a stack access (see Translator::ea)
+        let b_stack = matches!(base, Register::ESP | Register::EBP);
+        let uses = |x: Register| x != Register::None && is_gpr(x) && x.size() == 4 && dep & (1 << interp::gpr_index(x)) != 0;
+        return b_ok && !b_stack && b.segment_prefix() == Register::None && (uses(base) || uses(index));
+    }
+    false
+}
+
+/// Guest registers depending on the load after the register-only instruction
+/// `b` (see load_feeds_later_load), or None if `b` may access memory, call a
+/// helper or is not understood. Errs towards "independent": a register is only
+/// marked if its translation computes it from a marked register.
+fn dep_through(b: &Instruction, dep: u8) -> Option<u8> {
+    use Mnemonic::*;
+    if b.has_lock_prefix() || b.has_rep_prefix() || b.has_repe_prefix() || b.has_repne_prefix() || jit_off_mnemonic(b.mnemonic()) {
+        return None;
+    }
+    let reg32 = |k: u32| b.op_kind(k) == OpKind::Register && is_gpr(b.op_register(k)) && b.op_register(k).size() == 4;
+    let imm = |k: u32| {
+        matches!(b.op_kind(k), OpKind::Immediate8 | OpKind::Immediate16 | OpKind::Immediate32 | OpKind::Immediate8to32)
     };
-    let (base, index) = (b.memory_base(), b.memory_index());
-    // b's load must get its own barrier: not a stack access (see Translator::ea)
-    let b_stack = matches!(base, Register::ESP | Register::EBP);
-    b_ok && !b_stack && (base == r || index == r)
+    let bit = |r: Register| 1u8 << interp::gpr_index(r);
+    let has = |r: Register| r != Register::None && is_gpr(r) && r.size() == 4 && dep & bit(r) != 0;
+    match b.mnemonic() {
+        Nop => Some(dep),
+        Mov if b.op_count() == 2 && reg32(0) && reg32(1) => {
+            let d = b.op0_register();
+            Some(if has(b.op1_register()) { dep | bit(d) } else { dep & !bit(d) })
+        }
+        Mov if b.op_count() == 2 && reg32(0) && imm(1) => Some(dep & !bit(b.op0_register())),
+        Lea if b.op_count() == 2 && reg32(0) && b.segment_prefix() == Register::None => {
+            let d = b.op0_register();
+            Some(if has(b.memory_base()) || has(b.memory_index()) { dep | bit(d) } else { dep & !bit(d) })
+        }
+        Add | Sub | And | Or | Xor if b.op_count() == 2 && reg32(0) && (reg32(1) || imm(1)) => {
+            let d = b.op0_register();
+            if reg32(1) && b.op1_register() == d && matches!(b.mnemonic(), Sub | Xor) {
+                return Some(dep & !bit(d)); // zeroing idiom: do not rely on it
+            }
+            Some(if reg32(1) && has(b.op1_register()) { dep | bit(d) } else { dep })
+        }
+        Cmp | Test if b.op_count() == 2 && reg32(0) && (reg32(1) || imm(1)) => Some(dep),
+        Inc | Dec | Neg | Not if b.op_count() == 1 && reg32(0) => Some(dep),
+        Shl | Shr | Sar if b.op_count() == 2 && reg32(0) && b.op1_kind() == OpKind::Immediate8 => Some(dep),
+        _ => None,
+    }
+}
+
+/// Two-operand integer instruction with one memory and one general register or
+/// immediate operand, without prefixes that send it to the interpreter.
+fn alu_mem_plain(i: &Instruction) -> bool {
+    let kinds_ok = (0..2).all(|k| match i.op_kind(k) {
+        OpKind::Memory => true,
+        OpKind::Register => is_gpr(i.op_register(k)),
+        OpKind::Immediate8 | OpKind::Immediate16 | OpKind::Immediate32 | OpKind::Immediate8to16 | OpKind::Immediate8to32 => {
+            true
+        }
+        _ => false,
+    });
+    i.op_count() == 2
+        && (i.op0_kind() == OpKind::Memory) != (i.op1_kind() == OpKind::Memory)
+        && kinds_ok
+        && i.segment_prefix() == Register::None
+        && !i.has_lock_prefix()
+        && !i.has_rep_prefix()
+        && !i.has_repe_prefix()
+        && !i.has_repne_prefix()
+        && !jit_off_mnemonic(i.mnemonic())
 }
 
 // --- per-block translator ----------------------------------------------------------------------------
@@ -923,7 +1019,7 @@ struct Translator {
     tso: bool,
     /// The last effective address computed by ea() is ESP-based (thread-local stack).
     ea_stack: bool,
-    /// The current instruction's load needs no barrier (load_feeds_next_load).
+    /// The current instruction's load needs no barrier (load_feeds_later_load).
     ld_dep_next: bool,
     /// EBP holds a stack address: `mov ebp, esp` earlier in the block and EBP
     /// not written since (TSO: [ebp + x] is a stack access).

@@ -517,6 +517,85 @@ fn tso_barrier_shapes() {
         }),
         (2, 1)
     );
+    // a dependent ALU operand load (cmp [eax + ...]): one barrier
+    assert_eq!(
+        shape(&|a| {
+            a.mov(eax, dword_ptr(ebx + 0x18))?;
+            a.cmp(dword_ptr(eax + ecx + 0xa8), esi)
+        }),
+        (1, 0)
+    );
+    // dependency followed through register-only instructions
+    assert_eq!(
+        shape(&|a| {
+            a.mov(eax, dword_ptr(ebx))?;
+            a.add(eax, ecx)?;
+            a.inc(ecx)?;
+            a.mov(edi, eax)?;
+            a.lea(edx, dword_ptr(edi + 8))?;
+            a.mov(esi, dword_ptr(edx))
+        }),
+        (1, 0)
+    );
+    // ... into a call through a vtable
+    assert_eq!(
+        shape(&|a| {
+            a.mov(eax, dword_ptr(ecx))?;
+            a.call(dword_ptr(eax + 8))
+        }),
+        (1, 0)
+    );
+    // ... and into a read-modify-write
+    assert_eq!(
+        shape(&|a| {
+            a.mov(eax, dword_ptr(ebx))?;
+            a.add(dword_ptr(eax + 4), ecx)
+        }),
+        (1, 1)
+    );
+    // the register was overwritten (constant, zeroing idiom, other register) in between
+    for f in [
+        &(|a: &mut CodeAssembler| {
+            a.mov(eax, dword_ptr(ebx))?;
+            a.mov(eax, 5)?;
+            a.mov(esi, dword_ptr(eax))
+        }) as &dyn Fn(&mut CodeAssembler) -> Result<(), IcedError>,
+        &|a| {
+            a.mov(eax, dword_ptr(ebx))?;
+            a.xor(eax, eax)?;
+            a.mov(esi, dword_ptr(eax + ecx))
+        },
+        &|a| {
+            a.mov(eax, dword_ptr(ebx))?;
+            a.mov(eax, ecx)?;
+            a.mov(esi, dword_ptr(eax))
+        },
+        &|a| {
+            a.mov(eax, dword_ptr(ebx))?;
+            a.lea(eax, dword_ptr(ecx + 4))?;
+            a.mov(esi, dword_ptr(eax))
+        },
+    ] {
+        assert_eq!(shape(f), (2, 0));
+    }
+    // an instruction not followed (imul) or a store in between: no elision
+    assert_eq!(
+        shape(&|a| {
+            a.mov(eax, dword_ptr(ebx))?;
+            a.imul_3(eax, eax, 12)?;
+            a.mov(esi, dword_ptr(eax))
+        }),
+        (2, 0)
+    );
+    assert_eq!(
+        shape(&|a| {
+            a.mov(eax, dword_ptr(ebx))?;
+            a.add(eax, 4)?;
+            a.mov(dword_ptr(edi), ecx)?;
+            a.mov(esi, dword_ptr(eax))
+        }),
+        (2, 1)
+    );
     // the next load is a stack access without its own barrier: no elision
     assert_eq!(
         shape(&|a| {
@@ -538,3 +617,40 @@ fn tso_barrier_shapes() {
         (1, 0)
     );
 }
+
+/// Loads whose barrier is left out for a later address-dependent load
+/// (load_feeds_later_load) compute the same results as the interpreter.
+#[test]
+fn dependent_load_chains() {
+    let code = asm(|a| {
+        a.mov(eax, dword_ptr(ebx + 0x18))?;
+        a.cmp(dword_ptr(eax + ecx + 0x20), esi)?;
+        a.setne(dl)?;
+        a.mov(edi, dword_ptr(ebx + 4))?;
+        a.add(edi, ecx)?;
+        a.shl(ecx, 2)?;
+        a.lea(ebp, dword_ptr(edi + ecx + 8))?;
+        a.movzx(esi, word_ptr(ebp))?;
+        a.mov(eax, dword_ptr(ebx))?;
+        a.add(dword_ptr(eax + 0x40), esi)?;
+        a.mov(ecx, dword_ptr(ebx + 8))?;
+        a.test(byte_ptr(ecx + 3), 0x80)?;
+        a.mov(eax, dword_ptr(ebx + 12))?;
+        a.xor(eax, eax)?;
+        a.mov(eax, dword_ptr(eax + ebx))
+    });
+    let mut data = vec![0u8; 0x200];
+    for (off, v) in [(0u32, DATA + 0x80), (4, DATA + 0x10), (8, DATA + 0x100), (12, 0x1234), (0x18, DATA + 0x40)] {
+        data[off as usize..off as usize + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    for (i, b) in data.iter_mut().enumerate().skip(0x20) {
+        *b = (i * 13 + 5) as u8;
+    }
+    for (c, s) in [(0u32, 0u32), (4, 0x8d8a_8784), (8, 7)] {
+        let mut st = state();
+        st.gpr[ECX] = c;
+        st.gpr[ESI] = s;
+        check(&format!("dependent loads {c}"), &code, &st, &data, flags::ARITH);
+    }
+}
+
