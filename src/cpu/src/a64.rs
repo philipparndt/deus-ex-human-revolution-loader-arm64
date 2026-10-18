@@ -448,6 +448,19 @@ impl Asm {
     pub fn ldaddal_w(&mut self, ws: u32, wt: u32, xn: u32) {
         self.emit(0xb8e0_0000 | (ws << 16) | (xn << 5) | wt);
     }
+    /// ldclral / ldsetal / ldeoral / swpal ws, wt, [xn]: wt = old [xn]; [xn] = old & !ws, | ws, ^ ws, = ws
+    pub fn ldclral_w(&mut self, ws: u32, wt: u32, xn: u32) {
+        self.emit(0xb8e0_1000 | (ws << 16) | (xn << 5) | wt);
+    }
+    pub fn ldsetal_w(&mut self, ws: u32, wt: u32, xn: u32) {
+        self.emit(0xb8e0_3000 | (ws << 16) | (xn << 5) | wt);
+    }
+    pub fn ldeoral_w(&mut self, ws: u32, wt: u32, xn: u32) {
+        self.emit(0xb8e0_2000 | (ws << 16) | (xn << 5) | wt);
+    }
+    pub fn swpal_w(&mut self, ws: u32, wt: u32, xn: u32) {
+        self.emit(0xb8e0_8000 | (ws << 16) | (xn << 5) | wt);
+    }
     /// casal ws, wt, [xn]: if [xn] == ws then [xn] = wt; ws = old [xn] (atomic, acquire-release)
     pub fn casal_w(&mut self, ws: u32, wt: u32, xn: u32) {
         self.emit(0x88e0_fc00 | (ws << 16) | (xn << 5) | wt);

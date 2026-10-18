@@ -2475,10 +2475,11 @@ impl Translator {
             return r;
         }
         // Instructions with prefixes we do not model natively go to the interpreter.
-        let lock_ok = matches!(m, Xadd | Cmpxchg)
+        let lock_ok = (matches!(m, Xadd | Cmpxchg)
             && size == 4
             && insn.op0_kind() == OpKind::Memory
-            && insn.op1_kind() == OpKind::Register;
+            && insn.op1_kind() == OpKind::Register)
+            || (matches!(m, Inc | Dec | Add | Sub | And | Or | Xor) && size == 4 && insn.op0_kind() == OpKind::Memory);
         if (insn.has_lock_prefix() && !lock_ok) || insn.has_rep_prefix() || insn.has_repe_prefix() || insn.has_repne_prefix()
             || insn.segment_prefix() == Register::FS || insn.segment_prefix() == Register::GS
         {
@@ -2536,6 +2537,30 @@ impl Translator {
             Lea => {
                 self.ea(insn);
                 self.store(insn, T4, false);
+            }
+            // locked read-modify-write (reference counts): LSE atomics, see locked_rmw
+            Inc | Dec | Add | Sub | And | Or | Xor if insn.has_lock_prefix() => self.locked_rmw(insn, m, flags_live),
+            // xchg with memory is atomic on x86 (lock implied): swpal
+            Xchg if size == 4
+                && (insn.op0_kind() == OpKind::Memory) != (insn.op1_kind() == OpKind::Memory) =>
+            {
+                let r = gr(if insn.op0_kind() == OpKind::Register { insn.op0_register() } else { insn.op1_register() });
+                self.flush_flags();
+                self.xmm_spill();
+                self.ea(insn);
+                self.a.mov_w_imm(T3, 3);
+                self.a.tst_w(T4, T3);
+                let unaligned = self.a.bcond_fixup(Cond::Ne);
+                self.a.add_x(T5, BASE, T4);
+                self.a.swpal_w(r, T0, T5);
+                self.a.mov_w(r, T0);
+                let done = self.a.b_fixup();
+                self.a.bind(unaligned);
+                let cont = self.fallback(insn);
+                debug_assert!(cont);
+                self.a.bind(done);
+                self.nzcv = None;
+                self.dirty = false;
             }
             Add | Sub | Cmp | And | Or | Xor | Test => {
                 if size != 4 && size != 2 && size != 1 {
@@ -2646,6 +2671,37 @@ impl Translator {
                 self.load(insn, 0, T0);
                 self.a.mvn_w(T0, T0);
                 self.store(insn, T0, true);
+            }
+            // 8/16-bit shifts without live flags: in 32 bits on the zero- or
+            // sign-extended value (counts are masked to 5 bits like on x86)
+            Shl | Shr | Sar
+                if !flags_live
+                    && size < 4
+                    && (insn.op1_kind() != OpKind::Register || insn.op1_register() == Register::CL) =>
+            {
+                self.load(insn, 0, T0);
+                if m == Sar {
+                    if size == 1 { self.a.sxtb_w(T0, T0) } else { self.a.sxth_w(T0, T0) }
+                }
+                let skip = if insn.op1_kind() == OpKind::Register {
+                    self.a.ubfx_w(T1, G[1], 0, 5);
+                    Some(self.a.cbz_w_fixup(T1))
+                } else {
+                    self.a.mov_w_imm(T1, insn.immediate(1) as u32 & 31);
+                    None
+                };
+                if insn.op1_kind() == OpKind::Register || insn.immediate(1) as u32 & 31 != 0 {
+                    match m {
+                        Shl => self.a.lslv_w(T0, T0, T1),
+                        Shr => self.a.lsrv_w(T0, T0, T1),
+                        _ => self.a.asrv_w(T0, T0, T1),
+                    }
+                    self.store(insn, T0, true);
+                }
+                if let Some(skip) = skip {
+                    self.a.bind(skip);
+                }
+                self.nzcv = None;
             }
             Shl | Shr | Sar if !flags_live && size == 4 && insn.op1_kind() != OpKind::Register => {
                 let count = insn.immediate(1) as u32 & 31;
@@ -3126,6 +3182,76 @@ impl Translator {
             _ => return self.fallback(insn),
         }
         true
+    }
+
+    /// lock inc/dec/add/sub/and/or/xor on a 32-bit memory operand with an LSE
+    /// atomic (acquire-release, a full barrier like x86's lock). The flags are
+    /// computed from the old value the atomic returns. Unaligned operands (LSE
+    /// atomics fault on them) go to the interpreter; both paths leave the flags
+    /// in ctx.
+    fn locked_rmw(&mut self, insn: &Instruction, m: Mnemonic, flags_live: bool) {
+        use Mnemonic::*;
+        if flags_live && matches!(m, Inc | Dec) {
+            self.carry_into_fc(); // CF is kept
+        }
+        self.flush_flags();
+        self.xmm_spill();
+        self.ea(insn);
+        self.a.mov_w_imm(T3, 3);
+        self.a.tst_w(T4, T3);
+        let unaligned = self.a.bcond_fixup(Cond::Ne);
+        if matches!(m, Inc | Dec) {
+            self.a.mov_w_imm(T1, 1);
+        } else {
+            self.load(insn, 1, T1);
+        }
+        self.a.add_x(T5, BASE, T4);
+        let kind = match m {
+            Inc | Add => {
+                self.a.ldaddal_w(T1, T0, T5);
+                self.a.adds_w(T2, T0, T1);
+                if m == Inc { K_INC } else { K_ADD }
+            }
+            Dec | Sub => {
+                self.a.sub_w(T3, XZR, T1);
+                self.a.ldaddal_w(T3, T0, T5);
+                self.a.subs_w(T2, T0, T1);
+                if m == Dec { K_DEC } else { K_SUB }
+            }
+            And => {
+                self.a.mvn_w(T3, T1);
+                self.a.ldclral_w(T3, T0, T5);
+                self.a.ands_w(T2, T0, T1);
+                K_LOGIC
+            }
+            Or => {
+                self.a.ldsetal_w(T1, T0, T5);
+                self.a.orr_w(T2, T0, T1);
+                self.a.tst_w(T2, T2);
+                K_LOGIC
+            }
+            _ => {
+                self.a.ldeoral_w(T1, T0, T5);
+                self.a.eor_w(T2, T0, T1);
+                self.a.tst_w(T2, T2);
+                K_LOGIC
+            }
+        };
+        if flags_live {
+            self.a.mov_w(FA, T0);
+            self.a.mov_w(FB, T1);
+            self.a.mov_w(FR, T2);
+            self.nzcv = Some(FlagSrc { kind, size: 4 });
+            self.dirty = true;
+            self.flush_flags();
+        }
+        let done = self.a.b_fixup();
+        self.a.bind(unaligned);
+        let cont = self.fallback(insn);
+        debug_assert!(cont);
+        self.a.bind(done);
+        self.nzcv = None;
+        self.dirty = false;
     }
 
     /// 32-bit register forms operating directly on the host registers that

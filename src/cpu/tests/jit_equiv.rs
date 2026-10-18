@@ -654,6 +654,88 @@ fn dependent_load_chains() {
     }
 }
 
+/// lock inc/dec/add/sub/and/or/xor and xchg on memory (LSE atomics): results
+/// and flags (read by setcc/jcc right after), aligned and unaligned operands.
+#[test]
+fn locked_read_modify_write() {
+    for off in [0i32, 2] {
+        let code = asm(|a| {
+            let m = dword_ptr(ebx + off);
+            a.stc()?;
+            a.lock().inc(m)?;
+            a.setb(al)?; // CF kept by inc
+            a.sete(ah)?;
+            a.lock().dec(m)?;
+            a.sets(cl)?;
+            a.seto(ch)?;
+            a.lock().dec(dword_ptr(ebx + off + 8))?;
+            a.setne(dl)?;
+            a.lock().add(m, esi)?;
+            a.setb(dh)?;
+            a.lock().sub(dword_ptr(ebx + off + 12), 5)?;
+            a.setl(byte_ptr(esp - 1))?;
+            a.lock().and(dword_ptr(ebx + off + 16), 0xff00ff)?;
+            a.lock().or(dword_ptr(ebx + off + 20), edi)?;
+            a.sets(byte_ptr(esp - 2))?;
+            a.lock().xor(dword_ptr(ebx + off + 24), 0x5555)?;
+            a.lock().dec(dword_ptr(ebx + off + 28))?; // flags dead: the add below sets them
+            a.add(ebp, 1)?;
+            a.xchg(dword_ptr(ebx + off + 32), edi)?;
+            a.xchg(dword_ptr(ebx + off + 36), esi)
+        });
+        for (v, s) in [(0x7fff_ffffu32, 1u32), (0xffff_ffff, 0x8000_0000), (1, 0)] {
+            let mut st = state();
+            st.gpr[EBX] = DATA;
+            st.gpr[ESI] = s;
+            st.gpr[EDI] = 0x8000_1234;
+            let mut data = Vec::new();
+            for k in 0..12u32 {
+                data.extend_from_slice(&v.wrapping_add(k).to_le_bytes());
+            }
+            check(&format!("locked rmw {off} {v:#x}"), &code, &st, &data, flags::ARITH);
+        }
+    }
+}
+
+/// 8/16-bit shifts whose flags are dead (overwritten by the next instruction),
+/// every count by immediate and by cl, registers (also ah) and memory.
+#[test]
+fn narrow_shifts() {
+    for c in 0..34u32 {
+        let code = asm(|a| {
+            a.shl(al, c)?;
+            a.test(esi, esi)?;
+            a.shr(ah, c)?;
+            a.test(esi, esi)?;
+            a.sar(dx, c)?;
+            a.test(esi, esi)?;
+            a.shr(byte_ptr(ebx + 1), c)?;
+            a.test(esi, esi)?;
+            a.sar(word_ptr(ebx + 2), c)?;
+            a.test(esi, esi)?;
+            a.shl(word_ptr(ebx + 4), c)?;
+            a.test(esi, esi)?;
+            a.sar(bl, cl)?;
+            a.test(esi, esi)?;
+            a.shl(di, cl)?;
+            a.test(esi, esi)?;
+            a.shr(byte_ptr(ebp), cl)?;
+            a.test(esi, esi)?;
+            a.sar(ch, cl)?;
+            a.test(esi, esi)
+        });
+        let mut st = state();
+        st.gpr[EAX] = 0x1234_c3a5;
+        st.gpr[ECX] = c;
+        st.gpr[EDX] = 0x0000_8421;
+        st.gpr[EBX] = DATA;
+        st.gpr[EDI] = 0xffff_9003;
+        st.gpr[EBP] = DATA + 8;
+        let data = [0x81u8, 0x96, 0x02, 0x80, 0x55, 0xc3, 0, 0, 0xf0];
+        check(&format!("narrow shifts {c}"), &code, &st, &data, flags::ARITH);
+    }
+}
+
 /// Calls and returns through the return address stack (jit::RasEntry): nested
 /// and deep recursion (more frames than the ring holds), `ret imm16`, a
 /// changed return address, a call that never returns (call/pop), frames
