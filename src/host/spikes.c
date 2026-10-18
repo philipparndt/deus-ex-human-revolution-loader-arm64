@@ -24,6 +24,7 @@
 #include "log.h"
 #include "thunk.h"
 
+#include <dlfcn.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <unistd.h>
@@ -587,8 +588,8 @@ static int cmp_count(const void *a, const void *b) {
 }
 
 static void prof_report(uint64_t from, uint64_t to) {
-    static uint64_t g[4096][2], h[SPK_IDS + 2];
-    int ng = 0;
+    static uint64_t g[4096][2], gi[4096][2], rt[4096][2], h[SPK_IDS + 2];
+    int ng = 0, ngi = 0, nrt = 0;
     unsigned total = 0, nguest = 0, nhost = 0;
     memset(h, 0, sizeof h);
     uint32_t head = atomic_load_explicit(&prof_head, memory_order_relaxed);
@@ -597,15 +598,27 @@ static void prof_report(uint64_t from, uint64_t to) {
         if (p->t < from) break;
         if (p->t > to) continue;
         total++;
-        uint32_t eip = dxcpu_host_to_guest((uintptr_t)p->pc); // guest code may run nested in a host call
+        uint32_t at;
+        uint32_t eip = dxcpu_host_to_guest_insn((uintptr_t)p->pc, &at); // guest code may run nested in a host call
         if (eip) {
             nguest++;
             int i = 0;
             while (i < ng && g[i][0] != eip) i++;
             if (i == ng && ng < 4096) g[ng][0] = eip, g[ng][1] = 0, ng++;
             if (i < 4096) g[i][1]++;
+            i = 0;
+            while (i < ngi && gi[i][0] != at) i++;
+            if (i == ngi && ngi < 4096) gi[ngi][0] = at, gi[ngi][1] = 0, ngi++;
+            if (i < 4096) gi[i][1]++;
         } else if (p->id < SPK_IDS && p->id != SPK_OUT) {
             h[p->id]++, nhost++;
+        } else {
+            // JIT runtime (dispatcher, interpreter fallbacks, translation): by host pc
+            uint64_t f = p->pc;
+            int i = 0;
+            while (i < nrt && rt[i][0] != f) i++;
+            if (i == nrt && nrt < 4096) rt[nrt][0] = f, rt[nrt][1] = 0, nrt++;
+            if (i < 4096) rt[i][1]++;
         }
     }
     if (!total) return;
@@ -614,6 +627,24 @@ static void prof_report(uint64_t from, uint64_t to) {
     app(&a, "profile: WinMain %u samples (%u guest code, %u host calls, %u JIT runtime); guest blocks:", total, nguest, nhost,
         total - nguest - nhost);
     for (int i = 0; i < ng && i < 24; i++) app(&a, " %#llx:%llu", (unsigned long long)g[i][0], (unsigned long long)g[i][1]);
+    LOGI("%s", a.buf);
+    qsort(gi, (size_t)ngi, sizeof gi[0], cmp_count);
+    a.n = 0;
+    app(&a, "profile:   guest instructions:");
+    for (int i = 0; i < ngi && i < 24; i++) app(&a, " %#llx:%llu", (unsigned long long)gi[i][0], (unsigned long long)gi[i][1]);
+    LOGI("%s", a.buf);
+    qsort(rt, (size_t)nrt, sizeof rt[0], cmp_count);
+    a.n = 0;
+    // image-relative pcs (symbolise with atos -o <image> -l 0 <offsets>; dladdr only knows exported symbols)
+    app(&a, "profile:   runtime pcs:");
+    for (int i = 0; i < nrt && i < 32; i++) {
+        Dl_info di;
+        if (dladdr((void *)rt[i][0], &di))
+            app(&a, " %s@%#llx:%llu", strrchr(di.dli_fname, '/') ? strrchr(di.dli_fname, '/') + 1 : di.dli_fname,
+                (unsigned long long)(rt[i][0] - (uint64_t)di.dli_fbase), (unsigned long long)rt[i][1]);
+        else
+            app(&a, " %#llx:%llu", (unsigned long long)rt[i][0], (unsigned long long)rt[i][1]);
+    }
     LOGI("%s", a.buf);
     a.n = 0;
     app(&a, "profile:   host:");

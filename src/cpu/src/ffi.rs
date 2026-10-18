@@ -79,6 +79,14 @@ pub extern "C" fn dxcpu_host_to_guest(pc: usize) -> u32 {
     crate::jit::host_to_guest(pc)
 }
 
+/// Like dxcpu_host_to_guest, and the guest instruction at host pc into *insn.
+#[unsafe(no_mangle)]
+pub extern "C" fn dxcpu_host_to_guest_insn(pc: usize, insn: *mut u32) -> u32 {
+    let (block, at) = crate::jit::host_to_guest_insn(pc);
+    unsafe { *insn = at };
+    block
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn dxcpu_engine_flush(eng: *mut Engine) {
     match unsafe { &mut *eng } {
@@ -197,8 +205,9 @@ pub extern "C" fn dxcpu_print_stats() {
     v.sort_by(|a, b| b.cmp(a));
     let total: u64 = v.iter().map(|(c, _)| c).sum();
     eprintln!(
-        "dxcpu: {} dispatcher entries, {} interpreted instructions",
+        "dxcpu: {} dispatcher entries ({} host calls), {} interpreted instructions",
         crate::jit::DISPATCH_COUNT.swap(0, Ordering::Relaxed),
+        crate::jit::HOST_CALL_COUNT.swap(0, Ordering::Relaxed),
         total
     );
     if let Some(m) = crate::jit::ADDR_COUNTS.lock().unwrap().take() {

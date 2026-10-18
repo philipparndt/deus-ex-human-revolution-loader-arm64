@@ -232,6 +232,8 @@ pub static TRANSLATE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 pub static TRANSLATE_BLOCKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static FALLBACK_COUNT: [std::sync::atomic::AtomicU64; 2048] = [const { std::sync::atomic::AtomicU64::new(0) }; 2048];
 pub static DISPATCH_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Host calls made through the stub handler (statistics).
+pub static HOST_CALL_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 // Debugging aid: DXCPU_JIT_OFF=sse,fast,int,all sends those instruction groups
 // to the interpreter (bisecting translation bugs against the interpreter).
@@ -260,23 +262,34 @@ pub fn verify_on() -> bool {
 // Host code address -> guest block, for in-process profiling (dxcpu_block_map_on,
 // dxcpu_host_to_guest). Off unless the host asks for it.
 pub static BLOCK_MAP_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-pub static BLOCK_MAP: std::sync::Mutex<std::collections::BTreeMap<usize, (u32, u32)>> =
+/// host start -> (size, guest eip, (word offset, guest eip) of each instruction's code)
+pub static BLOCK_MAP: std::sync::Mutex<std::collections::BTreeMap<usize, (u32, u32, Box<[(u32, u32)]>)>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// Guest eip of the block containing host address pc, or 0.
 pub fn host_to_guest(pc: usize) -> u32 {
+    host_to_guest_insn(pc).0
+}
+
+/// (block eip, eip of the guest instruction whose code contains pc), or zeros.
+/// Cold paths and exit stubs after the block body count as its last instruction.
+pub fn host_to_guest_insn(pc: usize) -> (u32, u32) {
     let m = BLOCK_MAP.lock().unwrap();
     match m.range(..=pc).next_back() {
-        Some((&start, &(size, eip))) if pc < start + size as usize => eip,
-        _ => 0,
+        Some((&start, (size, eip, insns))) if pc < start + *size as usize => {
+            let w = ((pc - start) / 4) as u32;
+            let i = insns.partition_point(|&(off, _)| off <= w);
+            (*eip, if i == 0 { *eip } else { insns[i - 1].1 })
+        }
+        _ => (0, 0),
     }
 }
 
-fn perfmap_add(host: usize, size: usize, eip: u32) {
+fn perfmap_add(host: usize, size: usize, eip: u32, insns: Vec<(u32, u32)>) {
     use std::io::Write;
     if BLOCK_MAP_ON.load(std::sync::atomic::Ordering::Relaxed) {
         if let Ok(mut m) = BLOCK_MAP.lock() {
-            m.insert(host, (size as u32, eip));
+            m.insert(host, (size as u32, eip, insns.into_boxed_slice()));
         }
     }
     static F: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> = std::sync::OnceLock::new();
@@ -627,7 +640,12 @@ impl Jit {
             seg_checks[j..k].fill(any);
             j = k.max(j + 1);
         }
+        let map_on = BLOCK_MAP_ON.load(std::sync::atomic::Ordering::Relaxed);
+        let mut insn_pos = Vec::new();
         for (i, insn) in insns.iter().enumerate() {
+            if map_on {
+                insn_pos.push((t.a.pos() as u32, insn.ip32()));
+            }
             let live = flags_live_after(&insns, i);
             t.ld_dep_next = t.tso && load_feeds_next_load(insn, insns.get(i + 1));
             t.seg_checks = seg_checks[i];
@@ -659,7 +677,7 @@ impl Jit {
         }
         let p = self.buf.add(&code).expect("jit buffer");
         debug_assert_eq!(p as usize, start);
-        perfmap_add(p as usize, code.len() * 4, eip);
+        perfmap_add(p as usize, code.len() * 4, eip, insn_pos);
         self.keep.extend(t.keep.drain(..));
         for (pos, target) in t.exits {
             let at = unsafe { (p as *mut u32).add(pos) };
@@ -3966,6 +3984,9 @@ impl JitEngine {
                 // The lazy flags are kept as they are (the Exit::Stub path drops
                 // them; no thunk reads or defines the arithmetic flags).
                 let h = STUB_HANDLER.load(std::sync::atomic::Ordering::Relaxed);
+                if STATS_ON.load(std::sync::atomic::Ordering::Relaxed) {
+                    HOST_CALL_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 if h != 0 {
                     let f: StubHandler = unsafe { std::mem::transmute(h) };
                     unsafe {
