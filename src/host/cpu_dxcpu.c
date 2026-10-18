@@ -13,6 +13,7 @@
 #include <unistd.h>
 #include <time.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #define STUB_BASE 0xFFC00000u
 #define MAX_STUBS 65536u
@@ -33,6 +34,7 @@ struct dthread {
     struct guest_regs *volatile call;
     pthread_t self;
     bool is_main;
+    char warm_name[64]; // name for the warm start before the thread's first guest call
     struct dthread *next;
 };
 
@@ -118,12 +120,16 @@ void cpu_dump_guest_threads(void) {
     }
 }
 
+static bool warm_on; // see cpu_code_loaded
+
 static void ensure_depth(int depth) {
     struct dthread *t = cur();
     if (depth >= MAX_DEPTH) fatal("dxcpu: host/guest call nesting too deep");
     if (!t->eng[depth]) {
         t->eng[depth] = dxcpu_engine_new(STUB_BASE, RET_BASE + MAX_DEPTH * STUB_SIZE);
         dxcpu_engine_set_user(t->eng[depth], (uintptr_t)t);
+        if (warm_on && depth == 0 && t->is_main) dxcpu_engine_warm(t->eng[0], "main");
+        else if (warm_on && depth == 0 && t->warm_name[0]) dxcpu_engine_warm(t->eng[0], t->warm_name);
         t->st[depth] = dxcpu_state_new();
     }
 }
@@ -328,6 +334,48 @@ bool cpu_crash_regs(uint32_t *eip, uint32_t *esp, uint32_t *ebp, uint32_t regs[8
     *esp = regs[4];
     *ebp = regs[5];
     return true;
+}
+
+// --- warm start (DXH_JIT_WARM=0 turns it off) -----------------------------------------------------
+// The guest blocks each named thread translated are kept in
+// ~/Library/Caches/dxhost/jit-blocks-<code hash>.bin and translated again when a
+// thread of that name starts (on that thread, before it runs guest code), so
+// code that runs for the first time in a frame (level streaming) is ready.
+static void warm_save(void) {
+    if (!dxcpu_warm_save()) LOGE("dxcpu: could not write the JIT warm start cache");
+}
+
+static void *warm_saver(void *arg) {
+    for (;;) {
+        sleep(20);
+        warm_save();
+    }
+    return arg;
+}
+
+void cpu_code_loaded(const uint32_t *ranges, int n) {
+    const char *e = getenv("DXH_JIT_WARM");
+    if ((e && !strcmp(e, "0")) || !getenv("HOME")) return;
+    char dir[1024];
+    snprintf(dir, sizeof dir, "%s/Library/Caches/dxhost", getenv("HOME"));
+    mkdir(dir, 0755);
+    uint32_t blocks = dxcpu_warm_init(dir, ranges, (uint32_t)n);
+    LOGI("dxcpu: warm start cache for %d code ranges: %u blocks", n, blocks);
+    warm_on = true;
+    atexit(warm_save);
+    pthread_t th;
+    pthread_create(&th, NULL, warm_saver, NULL);
+    pthread_detach(th);
+    // the host main thread runs guest code too (initializers, main queue work)
+    struct dthread *t = cur();
+    if (t->is_main && t->eng[0]) dxcpu_engine_warm(t->eng[0], "main");
+}
+
+void cpu_thread_named(const char *name) {
+    struct dthread *t = cur();
+    if (!warm_on || !name || !name[0]) return;
+    if (t->eng[0]) dxcpu_engine_warm(t->eng[0], name);
+    else strlcpy(t->warm_name, name, sizeof t->warm_name); // see ensure_depth
 }
 
 void cpu_code_changed(gaddr_t addr, uint32_t len) {

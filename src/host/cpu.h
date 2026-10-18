@@ -77,3 +77,9 @@ void cpu_main_heartbeat(void);
 // Guest code in [addr, addr+len) may have changed: drop translations of it
 // (native backend; Rosetta and Unicorn track code writes themselves).
 void cpu_code_changed(gaddr_t addr, uint32_t len);
+// The images' code is loaded and patched: the n ranges [lo, hi) (pairs) stay
+// as they are (native backend: warm start of the JIT, see dxcpu_warm_init).
+void cpu_code_loaded(const uint32_t *ranges, int n);
+// The current guest thread was named (native backend: warm start; before the
+// thread runs guest code, the name applies from its first guest call).
+void cpu_thread_named(const char *name);

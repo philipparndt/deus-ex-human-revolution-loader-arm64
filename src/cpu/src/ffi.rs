@@ -61,10 +61,38 @@ pub extern "C" fn dxcpu_set_stub_handler(f: Option<crate::jit::StubHandler>) {
 #[unsafe(no_mangle)]
 pub extern "C" fn dxcpu_translate_stats(ns: *mut u64, blocks: *mut u64) {
     use std::sync::atomic::Ordering::Relaxed;
+    crate::jit::TRANSLATE_TIMING.store(true, Relaxed);
     unsafe {
         *ns = crate::jit::TRANSLATE_NS.load(Relaxed);
         *blocks = crate::jit::TRANSLATE_BLOCKS.load(Relaxed);
     }
+}
+
+/// Warm start (see warm.rs): guest code ranges (n pairs lo, hi) whose
+/// translated blocks are recorded per thread name, cache directory `dir`.
+/// Returns the number of block addresses in the cache file.
+#[unsafe(no_mangle)]
+pub extern "C" fn dxcpu_warm_init(dir: *const std::ffi::c_char, ranges: *const u32, n: u32) -> u32 {
+    let dir = unsafe { std::ffi::CStr::from_ptr(dir) }.to_string_lossy();
+    let r = unsafe { std::slice::from_raw_parts(ranges, 2 * n as usize) };
+    let ranges: Vec<(u32, u32)> = r.chunks(2).map(|c| (c[0], c[1])).collect();
+    crate::warm::init(&dir, &ranges) as u32
+}
+
+/// Record the engine's blocks under `name` (a thread name) and translate the
+/// blocks recorded under it before (on the engine's thread, at its next dispatch).
+#[unsafe(no_mangle)]
+pub extern "C" fn dxcpu_engine_warm(eng: *mut Engine, name: *const std::ffi::c_char) {
+    let name = unsafe { std::ffi::CStr::from_ptr(name) }.to_string_lossy();
+    if let Engine::Jit(j) = unsafe { &mut *eng } {
+        j.set_warm_name(&name);
+    }
+}
+
+/// Write the warm start cache file (if anything was added). Returns false on error.
+#[unsafe(no_mangle)]
+pub extern "C" fn dxcpu_warm_save() -> bool {
+    crate::warm::save()
 }
 
 /// Start recording host -> guest block addresses (for dxcpu_host_to_guest).

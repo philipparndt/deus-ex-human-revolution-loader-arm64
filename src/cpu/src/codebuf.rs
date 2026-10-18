@@ -63,6 +63,28 @@ impl CodeBuf {
         Some(dst)
     }
 
+    /// Like `add`, and write the words `patches` (block chaining) in the same
+    /// write window.
+    pub fn add_patched(&mut self, code: &[u32], patches: &[(*mut u32, u32)]) -> Option<*const u8> {
+        let bytes = code.len() * 4;
+        let aligned = (self.used + 15) & !15;
+        if aligned + bytes > self.size {
+            return None;
+        }
+        let dst = unsafe { self.base.add(aligned) };
+        unsafe {
+            pthread_jit_write_protect_np(0);
+            ptr::copy_nonoverlapping(code.as_ptr() as *const u8, dst, bytes);
+            for &(at, insn) in patches {
+                at.write(insn);
+            }
+            pthread_jit_write_protect_np(1);
+            icache_sync(dst as usize, bytes, patches.iter().map(|&(at, _)| at as usize));
+        }
+        self.used = aligned + bytes;
+        Some(dst)
+    }
+
     /// Patch one instruction word in place (block chaining).
     pub fn patch(&mut self, at: *mut u32, insn: u32) {
         unsafe {
@@ -80,6 +102,32 @@ impl CodeBuf {
     pub fn contains(&self, p: *const u8) -> bool {
         p >= self.base && (p as usize) < self.base as usize + self.size
     }
+}
+
+/// Instruction cache maintenance after writing [start, start + len) and the
+/// words at `words` in one sequence (sys_icache_invalidate per range costs a
+/// dsb + isb each): dsb ish, ic ivau per 64-byte line (with a dsb every 16
+/// lines, as sys_icache_invalidate does on CPUs that need it), dsb ish, isb.
+unsafe fn icache_sync(start: usize, len: usize, words: impl Iterator<Item = usize>) {
+    const LINE: usize = 64;
+    let mut n = 0u32;
+    let mut ic = |a: usize| unsafe {
+        std::arch::asm!("ic ivau, {0}", in(reg) a, options(nostack, preserves_flags));
+        n += 1;
+        if n % 16 == 0 {
+            std::arch::asm!("dsb ish", options(nostack, preserves_flags));
+        }
+    };
+    unsafe { std::arch::asm!("dsb ish", options(nostack, preserves_flags)) };
+    let mut a = start & !(LINE - 1);
+    while a < start + len {
+        ic(a);
+        a += LINE;
+    }
+    for w in words {
+        ic(w & !(LINE - 1));
+    }
+    unsafe { std::arch::asm!("dsb ish", "isb", options(nostack, preserves_flags)) };
 }
 
 impl Drop for CodeBuf {

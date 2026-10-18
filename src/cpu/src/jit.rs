@@ -262,6 +262,8 @@ pub static STATS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 /// Time spent translating blocks and their number, all threads (dxcpu_translate_stats).
 pub static TRANSLATE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static TRANSLATE_BLOCKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// TRANSLATE_NS is only kept once someone asked for it (two clock reads per block).
+pub static TRANSLATE_TIMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub static FALLBACK_COUNT: [std::sync::atomic::AtomicU64; 2048] = [const { std::sync::atomic::AtomicU64::new(0) }; 2048];
 pub static DISPATCH_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Host calls made through the stub handler (statistics).
@@ -519,6 +521,9 @@ pub struct Jit {
     /// Return address stack and its top (read and written by translated code via ctx.ras).
     ras: Box<RasRing>,
     ras_sp: usize,
+    /// Record the guest addresses of translated blocks in `new_blocks` (warm start, see warm.rs).
+    pub record: bool,
+    pub new_blocks: Vec<u32>,
 }
 
 const BUF_SIZE: usize = 64 << 20;
@@ -577,21 +582,37 @@ impl Jit {
             last_body: 0,
             ras: Box::new(RasRing([RasEntry { eip: u32::MAX, esp: u32::MAX, code: 0 }; RAS_SIZE])),
             ras_sp: 0,
+            record: false,
+            new_blocks: Vec::new(),
         }
     }
 
     pub(crate) fn decode(&self, eip: u32) -> Vec<Instruction> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(32);
         let mut ip = eip;
         while out.len() < 96 {
-            let insn = decode_at(ip);
-            out.push(insn);
-            ip = insn.next_ip32();
-            if insn.is_invalid() || insn.flow_control() != FlowControl::Next {
-                break;
-            }
-            if ip >= self.stub_lo && ip < self.stub_hi {
-                break;
+            // One decoder for the instructions that start at least 15 bytes
+            // before the end of the page (they cannot reach into the next);
+            // the last few one at a time (decode_at).
+            let room = 0x4000 - (ip % 0x4000);
+            let mut dec = (room > 15).then(|| {
+                let bytes = unsafe { std::slice::from_raw_parts(mem::ptr(ip), room as usize) };
+                Decoder::with_ip(32, bytes, ip as u64, DecoderOptions::NONE)
+            });
+            loop {
+                let insn = match &mut dec {
+                    Some(d) if (d.position() as u32) < room - 15 => d.decode(),
+                    Some(_) => break,
+                    None => decode_at(ip),
+                };
+                out.push(insn);
+                ip = insn.next_ip32();
+                if insn.is_invalid() || insn.flow_control() != FlowControl::Next || (ip >= self.stub_lo && ip < self.stub_hi) {
+                    return out;
+                }
+                if out.len() >= 96 || dec.is_none() {
+                    break;
+                }
             }
         }
         out
@@ -634,10 +655,17 @@ impl Jit {
     }
 
     fn translate(&mut self, eip: u32) -> *const u8 {
+        use std::sync::atomic::Ordering::Relaxed;
+        TRANSLATE_BLOCKS.fetch_add(1, Relaxed);
+        if self.record {
+            self.new_blocks.push(eip);
+        }
+        if !TRANSLATE_TIMING.load(Relaxed) {
+            return self.translate_inner(eip);
+        }
         let t0 = std::time::Instant::now();
         let p = self.translate_inner(eip);
-        TRANSLATE_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-        TRANSLATE_BLOCKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        TRANSLATE_NS.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
         p
     }
 
@@ -645,7 +673,9 @@ impl Jit {
         if self.buf.remaining() < 1 << 20 {
             // Out of code space: start over (all chains are dropped with the blocks).
             let (lo, hi, fp) = (self.stub_lo, self.stub_hi, self.fp_ok);
+            let (record, new_blocks) = (self.record, std::mem::take(&mut self.new_blocks));
             *self = Jit::with_mode(lo, hi, fp);
+            (self.record, self.new_blocks) = (record, new_blocks);
         }
         let insns = self.decode(eip);
         if let Some(last) = insns.last() {
@@ -708,8 +738,9 @@ impl Jit {
         }
         self.last_body = t.a.pos();
         t.finish();
-        let code = std::mem::take(&mut t.a.code);
-        if let Some(path) = std::env::var_os("DXCPU_JITDUMP") {
+        let mut code = std::mem::take(&mut t.a.code);
+        static JITDUMP: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
+        if let Some(path) = JITDUMP.get_or_init(|| std::env::var_os("DXCPU_JITDUMP")) {
             // Debugging aid: append the block as assembler source (.long words).
             use std::io::Write;
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
@@ -719,40 +750,46 @@ impl Jit {
                 }
             }
         }
-        let p = self.buf.add(&code).expect("jit buffer");
+        // Exits to blocks that exist (and to this block itself) are linked in
+        // the code before it is published; earlier blocks waiting for this one
+        // are patched in the same write window (one W^X switch per block).
+        let mut later = Vec::new();
+        for (pos, target) in t.exits {
+            if (target >= self.stub_lo && target < self.stub_hi) || verify_on() {
+                continue; // stubs always go through the dispatcher; verify: every block does
+            }
+            let at = start + pos * 4;
+            let tp = if target == eip { Some(start) } else { self.blocks.get(&target).map(|&b| b as usize) };
+            match tp {
+                Some(tp) => code[pos] = branch_to(code[pos], at, tp),
+                None => later.push((target, at as *mut u32)),
+            }
+        }
+        let patches: Vec<(*mut u32, u32)> = match self.unlinked.remove(&eip) {
+            Some(waiters) => waiters.into_iter().map(|at| (at, branch_to(unsafe { at.read() }, at as usize, start))).collect(),
+            None => Vec::new(),
+        };
+        let p = self.buf.add_patched(&code, &patches).expect("jit buffer");
         debug_assert_eq!(p as usize, start);
         perfmap_add(p as usize, code.len() * 4, eip, insn_pos);
         self.keep.extend(t.keep.drain(..));
-        for (pos, target) in t.exits {
-            let at = unsafe { (p as *mut u32).add(pos) };
-            if target >= self.stub_lo && target < self.stub_hi {
-                continue; // stubs always go through the dispatcher
-            }
-            if verify_on() {
-                continue; // every block returns to the dispatcher
-            }
-            if let Some(&tp) = self.blocks.get(&target) {
-                self.link(at, tp);
-            } else {
-                self.unlinked.entry(target).or_default().push(at);
-            }
+        for (target, at) in later {
+            self.unlinked.entry(target).or_default().push(at);
         }
         self.blocks.insert(eip, p);
         self.translated += 1;
-        if let Some(waiters) = self.unlinked.remove(&eip).filter(|_| !verify_on()) {
-            for at in waiters {
-                self.link(at, p);
-            }
-        }
         p
     }
+}
 
-    fn link(&mut self, at: *mut u32, target: *const u8) {
-        let off = (target as isize - at as isize) / 4;
-        // b or bl (calls, see Translator::ras_push): keep the opcode
-        let op = unsafe { at.read() } & 0xfc00_0000;
-        self.buf.patch(at, op | ((off as u32) & 0x03ff_ffff));
-    }
+/// The branch word `insn` (b or bl, see Translator::ras_push) at address `at`
+/// retargeted to `target`.
+fn branch_to(insn: u32, at: usize, target: usize) -> u32 {
+    let off = (target as isize - at as isize) / 4;
+    (insn & 0xfc00_0000) | ((off as u32) & 0x03ff_ffff)
+}
+
+impl Jit {
 }
 
 fn is_shift(m: Mnemonic) -> bool {
@@ -4209,6 +4246,59 @@ pub struct JitEngine {
     code_gen: u32,
     /// Host value passed to the stub handler (dxcpu_engine_set_user).
     pub user: usize,
+    /// Warm start (warm.rs): the name this engine's blocks are recorded under,
+    /// and whether that name's recorded blocks are still to be translated.
+    warm_name: Option<String>,
+    warm_pending: bool,
+}
+
+impl JitEngine {
+    /// Record this engine's blocks under `name` and translate the blocks
+    /// recorded under it in earlier runs (at the next dispatch, on this
+    /// engine's thread). No effect without dxcpu_warm_init.
+    pub fn set_warm_name(&mut self, name: &str) {
+        if !crate::warm::on() || verify_on() {
+            return;
+        }
+        self.warm_flush();
+        self.warm_name = Some(name.to_string());
+        self.jit.record = true;
+        self.warm_pending = true;
+    }
+
+    fn warm_flush(&mut self) {
+        if let Some(name) = &self.warm_name {
+            if !self.jit.new_blocks.is_empty() {
+                crate::warm::record(name, &self.jit.new_blocks);
+                self.jit.new_blocks.clear();
+            }
+        }
+    }
+
+    /// Translate the blocks recorded under this engine's name, leaving room in
+    /// the code buffer for new code.
+    #[inline(never)]
+    #[cold]
+    fn warm_preload(&mut self) {
+        self.warm_pending = false;
+        let Some(name) = self.warm_name.clone() else { return };
+        let list = crate::warm::blocks(&name);
+        let t0 = std::time::Instant::now();
+        let record = std::mem::replace(&mut self.jit.record, false);
+        let mut n = 0;
+        for eip in list {
+            if self.jit.buf.remaining() < BUF_SIZE / 4 {
+                break;
+            }
+            if self.jit.blocks.contains_key(&eip) || !mem::readable(eip, 16) {
+                continue;
+            }
+            self.jit.translate(eip);
+            n += 1;
+        }
+        self.jit.record = record;
+        eprintln!("dxcpu: warm start of {}: {} blocks translated in {:.1} ms", name, n, t0.elapsed().as_secs_f64() * 1e3);
+    }
 }
 
 /// MXCSR control bits (exception flags ignored) for which native SSE float code is exact.
@@ -4336,6 +4426,8 @@ impl JitEngine {
             interp: Box::new(Engine::new(stub_lo, stub_hi)),
             code_gen: CODE_GEN.load(std::sync::atomic::Ordering::Acquire),
             user: 0,
+            warm_name: None,
+            warm_pending: false,
         }
     }
 
@@ -4382,10 +4474,18 @@ impl JitEngine {
             let g = CODE_GEN.load(std::sync::atomic::Ordering::Acquire);
             if g != self.code_gen {
                 let (lo, hi) = (self.jit.stub_lo, self.jit.stub_hi);
+                self.warm_flush();
                 self.jit = Jit::new(lo, hi);
+                self.jit.record = self.warm_name.is_some();
                 self.jit_nd = None;
                 self.interp.flush();
                 self.code_gen = g;
+            }
+            if self.warm_pending {
+                self.warm_preload();
+            }
+            if self.jit.new_blocks.len() >= 256 {
+                self.warm_flush();
             }
             // MXCSR only changes through interpreted instructions that end their block
             // (ldmxcsr, fxrstor) or host code between runs, so checking here suffices.
@@ -4406,6 +4506,7 @@ impl JitEngine {
                 break unsafe { std::mem::transmute::<u32, Exit>(ctx.exit_reason) };
             }
         };
+        self.warm_flush();
         // Exit::Stub is a call into the host (or a return to it): the arithmetic
         // flags are not preserved across calls and no thunk reads them, so the
         // lazy descriptor is dropped instead of materialised (once per thunk call).

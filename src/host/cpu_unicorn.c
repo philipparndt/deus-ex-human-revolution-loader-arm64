@@ -285,3 +285,5 @@ void cpu_main_heartbeat(void) {} // watchdog: native backend only
 void cpu_dump_guest_threads(void) {}
 
 void cpu_code_changed(gaddr_t addr, uint32_t len) { (void)addr; (void)len; }
+void cpu_code_loaded(const uint32_t *ranges, int n) { (void)ranges; (void)n; }
+void cpu_thread_named(const char *name) { (void)name; }

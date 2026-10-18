@@ -123,6 +123,10 @@ static void *thread_main(void *arg) {
     cur = t;
     cpu_set_thread_stack(t->stack_lo, t->stack_hi);
     stack_table_set(t->stack_lo, t->stack_hi, t->handle);
+    // threads the game does not name: their blocks are kept under the start routine
+    char name[32];
+    snprintf(name, sizeof name, "start %#x", t->start);
+    cpu_thread_named(name);
     uint32_t ret = gcall1(t->start, t->arg);
     gthread_exit_current(ret);
 }
@@ -203,6 +207,7 @@ THUNK(pthread_cancel) {
 }
 THUNK(pthread_setname_np) {
     pthread_setname_np(ARGS(0));
+    cpu_thread_named(ARGS(0));
     RET(0);
 }
 THUNK(pthread_mach_thread_np) {

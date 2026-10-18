@@ -16,6 +16,12 @@ void dxcpu_translate_stats(uint64_t *ns, uint64_t *blocks); // JIT translation t
 void dxcpu_block_map_on(void);             // record host -> guest block addresses from now on
 uint32_t dxcpu_host_to_guest(uintptr_t pc); // guest eip of the block at host pc, 0 if none
 uint32_t dxcpu_host_to_guest_insn(uintptr_t pc, uint32_t *insn); // same, and the guest instruction
+// Warm start: blocks translated in the code ranges (n pairs lo, hi) are recorded per
+// thread name in a cache file in dir and translated ahead when a thread of that name
+// starts again.
+uint32_t dxcpu_warm_init(const char *dir, const uint32_t *ranges, uint32_t n); // returns recorded blocks
+void dxcpu_engine_warm(dxcpu_engine *e, const char *name);
+bool dxcpu_warm_save(void);
 dxcpu_state *dxcpu_state_new(void);
 uint32_t dxcpu_run(dxcpu_engine *e, dxcpu_state *s, uint32_t stop);
 uint32_t dxcpu_get_reg(const dxcpu_state *s, uint32_t idx);

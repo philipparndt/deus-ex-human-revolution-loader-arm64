@@ -233,6 +233,18 @@ int main(int argc, char **argv) {
 
     for (int i = 0; i < nloaded; i++) macho_link(loaded[i], resolve_symbol);
     patches_apply(exe);
+    // code of all images (their __TEXT; images linked from objects: their whole range)
+    uint32_t code[2 * 64];
+    int ncode = 0;
+    for (int i = 0; i < nloaded && ncode < 64; i++) {
+        int k = 0;
+        for (int j = 0; j < loaded[i]->nsegs; j++)
+            if (!strcmp(loaded[i]->segs[j].name, "__TEXT"))
+                code[2 * ncode] = loaded[i]->segs[j].addr, code[2 * ncode + 1] = loaded[i]->segs[j].addr + loaded[i]->segs[j].vmsize, k++;
+        if (!k) code[2 * ncode] = loaded[i]->lo, code[2 * ncode + 1] = loaded[i]->hi, k = 1;
+        ncode += k;
+    }
+    cpu_code_loaded(code, ncode);
     runtime_images_loaded(loaded, nloaded);
     objc_bridge_register_images();
     objc_install_main_bundle();

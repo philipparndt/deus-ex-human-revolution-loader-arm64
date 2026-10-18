@@ -14,5 +14,6 @@ pub mod jit;
 pub mod mem;
 pub mod sse;
 pub mod state;
+pub mod warm;
 
 pub use state::{CpuState, Exit};
