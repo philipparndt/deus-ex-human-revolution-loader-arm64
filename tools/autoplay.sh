@@ -8,7 +8,9 @@
 #   tools/autoplay.sh SCRIPT [RUNS] [MINUTES_PER_RUN] [OUT_DIR]
 #
 # Extra environment (DXH_RENDER_SCALE, DXH_GL_NOSHADOW, DXCPU_TSO, ...) is passed
-# through to the game; DXH_HOST selects another dxhost build.
+# through to the game; DXH_HOST selects another dxhost build. SAVESET=NAME (or a
+# directory) starts every run from that save set instead of the player's saves,
+# see tools/savesets.sh.
 set -u
 cd "$(dirname "$0")/.."
 SCRIPT=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
@@ -19,6 +21,14 @@ APP=${HR_APP:-games/hr/Deus Ex Human Revolution - Directors Cut.app}
 HOST=${DXH_HOST:-build/arm64-dxcpu/dxhost}
 SAVES=$(ls -d "$HOME/Library/Application Support/Steam/userdata/"*/238010/remote 2>/dev/null | head -1)
 PREFS="$HOME/Library/Application Support/Feral Interactive/Deus Ex Human Revolution - Directors Cut/Preferences Data"
+SETS=${DXH_SAVESETS:-$HOME/Library/Application Support/dxhost/savesets}
+SET=
+if [ -n "${SAVESET:-}" ]; then
+    SET=$SAVESET
+    [ -d "$SET" ] || SET=$SETS/$SAVESET
+    [ -f "$SET/saveindex" ] || { echo "no save set $SAVESET (tools/savesets.sh list)"; exit 1; }
+    [ -n "$SAVES" ] || { echo "no Steam save folder to put the save set in"; exit 1; }
+fi
 
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
@@ -46,8 +56,11 @@ for ((i = 1; i <= RUNS; i++)); do
     # skip Feral's launcher (it sometimes ignored the bot's Return); the
     # player's preferences come back from the backup after the run
     [ -f "$PREFS" ] && sed -i.bak 's/"GameOptionsDialogShouldShow" type="integer">1/"GameOptionsDialogShouldShow" type="integer">0/' "$PREFS" && rm -f "$PREFS.bak"
+    if [ -n "$SET" ]; then # "continue" in the main menu loads the newest save of the set
+        rm -rf "$SAVES" && cp -Rp "$SET" "$SAVES"
+    fi
     START=$(date +%s)
-    echo "run $i: seed $SEED, $(date +%H:%M:%S)"
+    echo "run $i: seed $SEED, $(date +%H:%M:%S)${SET:+, save set $(basename "$SET")}"
     DXH_AUTOPLAY="$SCRIPT" DXH_AUTOPLAY_OUT="$RUN" DXH_AUTOPLAY_SEED=$SEED \
         DXH_AUTOPLAY_SHOTS=${DXH_AUTOPLAY_SHOTS:-60} \
         DXH_RENDER_SCALE=${DXH_RENDER_SCALE:-2} DXH_FPS=${DXH_FPS:-10} DXH_SLOW_MS=${DXH_SLOW_MS:-50} \

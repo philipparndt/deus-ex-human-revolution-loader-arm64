@@ -127,6 +127,12 @@ objectives reached, closest distances, places seen).
 tools/autoplay.sh tools/autoplay/play.txt 10 30 autoplay-out/run1   # 10 runs, 30 min each
 ```
 
+Save sets start the bot elsewhere in the game: `tools/savesets.sh save NAME`
+copies the current saves into a set (kept outside the repository, in
+`~/Library/Application Support/dxhost/savesets`), `SAVESET=NAME tools/autoplay.sh ...`
+starts from it ("continue" loads its newest save), and
+`tools/savesets.sh run tools/autoplay/play.txt 10` plays every set in turn.
+
 `DXH_AUTOPLAY_RECORD=<file>` records the player's own keyboard and mouse input
 (with or without a bot script); `replay FILE` in a script plays it back, e.g.
 to walk a route to a spot that stutters.
