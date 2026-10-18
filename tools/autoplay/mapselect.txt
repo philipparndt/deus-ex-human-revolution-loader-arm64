@@ -1,0 +1,23 @@
+# Map selector (needs DXH_DEBUGMENU=1): start the first Detroit hub at "City Street".
+# Streams: right x3 = "Sarif HQ2 - Detroit 1 (CH1)"; down = its units; right x5 = City Street.
+wait 15
+key return
+waitfor "MAP SELECTOR" 90
+wait 3
+menu "MAP SELECTOR"
+wait 8
+repeat 3
+key right
+wait 1.2
+end
+key down
+wait 2
+repeat 5
+key right
+wait 1
+end
+ocr
+key return
+wait 90
+ocr
+shot loaded

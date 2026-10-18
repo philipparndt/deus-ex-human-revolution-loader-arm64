@@ -94,6 +94,7 @@ Useful environment variables:
 | `DXH_METAL_CACHE=path\|0` | Metal shader cache, recorded programs and pipelines (default `~/Library/Caches/dxhost/mgl`; `0` = off); `make metal-precompile` compiles everything recorded into it |
 | `DXH_METAL_WARM=0` | no background warm-up of the recorded programs and pipelines at start |
 | `DXH_METAL_WAIT=1` | draws wait for shaders and pipelines still compiling (like OpenGL) instead of being skipped |
+| `DXH_DEBUGMENU=1` | show the developers' map selector in the main menu and the debug menu entry in the pause menu (see below) |
 
 Native CPU core (`build/arm64-dxcpu`):
 
@@ -104,6 +105,20 @@ Native CPU core (`build/arm64-dxcpu`):
 | `DXCPU_VERIFY=1` | run every block in the interpreter as well and report blocks whose results differ (slow; shared-memory races show up as noise) |
 | `DXCPU_JIT_OFF=sse,fast,int,x87,all,m:Add+Shl` | interpret selected instruction groups (bisecting translation bugs) |
 | `DXCPU_INTERP=1` | interpreter only |
+
+### Map selector and debug menu
+
+The game still contains the developers' map selector and debug menu; the
+retail build only hides their menu entries. `DXH_DEBUGMENU=1` shows them
+(`patch_hr_debug_menu` in `src/host/patches.c`). "MAP SELECTOR" then appears
+below "Quit game" in the main menu. It lists the streams (chapters/levels,
+e.g. "Sarif HQ2 - Detroit 1 (CH1)", "Lower Hengsha 1 (CH2)") and, per stream,
+its units (areas, e.g. City Street, Industrial Area, Police Station of the
+first Detroit hub). Keys: Left/Right choose, Return loads the stream (A), Down
+shows the stream's units (B), then Left/Right and Return load one unit, Up goes
+back to the streams. A map selector start is a fresh game state, so do not
+save over your own saves from it. The pause menu's debug menu entry depends on
+data the game may not ship and is not tested yet.
 
 ## Unattended play testing
 
