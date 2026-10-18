@@ -146,8 +146,14 @@ STEAM ?= offline
 run: native-dxcpu
 	DXH_STEAM=$(STEAM) DXH_RENDER_SCALE=$(RENDER_SCALE) $(DXCPU_DIR)/dxhost "$(HR_APP)"
 
-# Metal renderer (docs/METAL.md, in development); render scale is not supported there yet
+# Metal renderer (docs/METAL.md, in development); render scale is not supported there yet.
+# Turns off the game's own prewarm shader logging (its PrewarmShaderLogDisabled
+# preference): it checks the log files thousands of times while an area streams in,
+# a large part of the stutter at that moment. Set it back to 0 in the preferences
+# to log again.
+HR_PREFS ?= $(HOME)/Library/Application Support/Feral Interactive/Deus Ex Human Revolution - Directors Cut/Preferences Data
 run-metal: native-dxcpu
+	-@[ -f "$(HR_PREFS)" ] && sed -i '' 's/"PrewarmShaderLogDisabled" type="integer">0/"PrewarmShaderLogDisabled" type="integer">1/' "$(HR_PREFS)"
 	DXH_METAL=1 DXH_STEAM=$(STEAM) $(DXCPU_DIR)/dxhost "$(HR_APP)"
 
 # Compile every shader program the Metal renderer has seen in earlier runs (and the
