@@ -161,9 +161,38 @@ static void patch_hr_shader_text(int32_t slide) {
     LOGI("patch: HR shader text generation goes through the host cache (%#x -> cave %#x)", call, k);
 }
 
+// Deus Ex: Human Revolution - Director's Cut: the developers' map selector and
+// debug menu are still in the code, but the Flash callbacks that ask for them
+// answer a constant false. With DXH_DEBUGMENU=1 they answer true:
+//   0x4b131b  start screen "CanShowMapSelectorOption"
+//   0x4c5b99  main menu setMenuInfo(canContinue, showMapSelector): second argument
+//   0x4d4952  pause menu "ShouldShowDebugMenu" (entry calls "OpenDebugMenu")
+// Each builds a Scaleform bool value {0, type 2, false}; the false becomes true.
+static void patch_hr_debug_menu(int32_t slide) {
+    static const struct { uint32_t at; uint8_t n; uint8_t orig[27]; } sites[] = {
+        {0x4b131b, 27, {0xC7, 0x85, 0x70, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00,  // mov [ebp-0x90], 0
+                        0xC7, 0x85, 0x74, 0xFF, 0xFF, 0xFF, 0x02, 0x00, 0x00, 0x00,  // mov [ebp-0x8c], 2 (bool)
+                        0xC6, 0x85, 0x78, 0xFF, 0xFF, 0xFF, 0x00}},                  // mov byte [ebp-0x88], 0
+        {0x4c5b99, 10, {0xC7, 0x45, 0xE4, 0x02, 0x00, 0x00, 0x00,                    // mov [ebp-0x1c], 2 (bool)
+                        0xC6, 0x00, 0x00}},                                          // mov byte [eax], 0
+        {0x4d4952, 18, {0xC7, 0x45, 0x80, 0x00, 0x00, 0x00, 0x00,                    // mov [ebp-0x80], 0
+                        0xC7, 0x45, 0x84, 0x02, 0x00, 0x00, 0x00,                    // mov [ebp-0x7c], 2 (bool)
+                        0xC6, 0x45, 0x88, 0x00}},                                    // mov byte [ebp-0x78], 0
+    };
+    const char *e = getenv("DXH_DEBUGMENU");
+    if (!e || !*e || !strcmp(e, "0")) return;
+    for (unsigned i = 0; i < sizeof sites / sizeof *sites; i++)
+        if (!site_matches(sites[i].at + (uint32_t)slide, sites[i].orig, sites[i].n)) return;
+    static const uint8_t one = 1;
+    for (unsigned i = 0; i < sizeof sites / sizeof *sites; i++)
+        code_write(sites[i].at + (uint32_t)slide + sites[i].n - 1, &one, 1);
+    LOGI("patch: HR map selector and debug menu entries enabled (DXH_DEBUGMENU)");
+}
+
 void patches_apply(struct image *exe) {
     if (getenv("DXH_NO_PATCHES")) return;
     patch_hr_movie_due(exe->slide);
     patch_hr_inflate_job(exe->slide);
     patch_hr_shader_text(exe->slide);
+    patch_hr_debug_menu(exe->slide);
 }
