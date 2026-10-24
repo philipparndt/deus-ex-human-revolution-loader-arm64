@@ -331,6 +331,28 @@ static void tex_alloc(struct mgl_tex *t, GLenum target, GLenum ifmt, int w, int 
          rb ? " (renderbuffer)" : "");
 }
 
+// APPLE_ycbcr_422 (the movie player uploads its 2vuy frames this way): pairs of
+// pixels share one chroma sample; little endian UNSIGNED_SHORT_8_8_APPLE is the
+// byte order Cb Y0 Cr Y1 ('2vuy'), the _REV type Y0 Cb Y1 Cr ('yuvs'). The
+// game's movies are H.264 in BT.709 video range, so that is the matrix used
+// here. (Apple's GL on Apple silicon converts with a steeper luma curve that
+// crushes everything below Y = 32; that is not matched.)
+static inline uint8_t clamp_u8(int v) { return v < 0 ? 0 : v > 255 ? 255 : (uint8_t)v; }
+static void ycbcr_row_to_bgra(GLenum type, const uint8_t *src, uint8_t *dst, int w) {
+    bool rev = type == GL_UNSIGNED_SHORT_8_8_REV_APPLE;
+    for (int i = 0; i < w; i++) {
+        const uint8_t *p = src + 4 * (i >> 1);
+        int y = rev ? p[(i & 1) * 2] : p[(i & 1) * 2 + 1];
+        int cb = (rev ? p[1] : p[0]) - 128;
+        int cr = (i | 1) < w ? (rev ? p[3] : p[2]) - 128 : 0; // odd width: the last pair is half there
+        int yy = 298 * (y - 16) + 128; // 1.164 in 8.8 fixed point, rounded
+        dst[4 * i] = clamp_u8((yy + 541 * cb) >> 8);             // B = 1.164 Y' + 2.112 Cb
+        dst[4 * i + 1] = clamp_u8((yy - 55 * cb - 136 * cr) >> 8); // G = 1.164 Y' - 0.213 Cb - 0.533 Cr
+        dst[4 * i + 2] = clamp_u8((yy + 459 * cr) >> 8);            // R = 1.164 Y' + 1.793 Cr
+        dst[4 * i + 3] = 255;
+    }
+}
+
 // Converts GL pixel data (format/type) of one row to the texture's pixel format.
 static bool convert_row(const struct mgl_tex *t, GLenum format, GLenum type, const uint8_t *src, uint8_t *dst, int w) {
     switch (t->pf) {
@@ -348,6 +370,9 @@ static bool convert_row(const struct mgl_tex *t, GLenum format, GLenum type, con
         } else if (format == GL_BGR && type == GL_UNSIGNED_BYTE) {
             for (int i = 0; i < w; i++)
                 dst[4 * i] = src[3 * i], dst[4 * i + 1] = src[3 * i + 1], dst[4 * i + 2] = src[3 * i + 2], dst[4 * i + 3] = 255;
+        } else if (format == GL_YCBCR_422_APPLE &&
+                   (type == GL_UNSIGNED_SHORT_8_8_APPLE || type == GL_UNSIGNED_SHORT_8_8_REV_APPLE)) {
+            ycbcr_row_to_bgra(type, src, dst, w);
         } else if (format == GL_BGRA && type == GL_UNSIGNED_INT_8_8_8_8) {
             for (int i = 0; i < w; i++)
                 dst[4 * i] = src[4 * i + 3], dst[4 * i + 1] = src[4 * i + 2], dst[4 * i + 2] = src[4 * i + 1],
@@ -391,6 +416,8 @@ static int gl_bytes_per_pixel(GLenum format, GLenum type) {
     case GL_UNSIGNED_INT_8_8_8_8_REV:
     case GL_UNSIGNED_INT_8_8_8_8:
     case GL_UNSIGNED_INT_2_10_10_10_REV: return 4;
+    case GL_UNSIGNED_SHORT_8_8_APPLE:
+    case GL_UNSIGNED_SHORT_8_8_REV_APPLE: return 2;
     case GL_UNSIGNED_SHORT:
     case GL_SHORT:
     case GL_HALF_FLOAT_ARB: return 2 * comps;
