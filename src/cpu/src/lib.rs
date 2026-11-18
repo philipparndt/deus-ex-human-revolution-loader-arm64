@@ -11,9 +11,11 @@ pub mod ffi;
 pub mod fpu;
 pub mod interp;
 pub mod jit;
+pub mod machine;
 pub mod mem;
 pub mod sse;
 pub mod state;
 pub mod warm;
+pub mod x64;
 
 pub use state::{CpuState, Exit};

@@ -197,6 +197,20 @@ int main(int argc, char **argv) {
         return mgl_precompile_main(argc - 2, argv + 2);
     }
 
+    // Windows PE executable: the Win32 layer (src/host/win) runs it.
+    {
+        FILE *f = fopen(argv[1], "rb");
+        char mz[2] = {0};
+        if (f) {
+            if (fread(mz, 1, 2, f) != 2) mz[0] = 0;
+            fclose(f);
+        }
+        if (mz[0] == 'M' && mz[1] == 'Z') {
+            extern int win_main(int argc, char **argv);
+            return win_main(argc - 1, argv + 1);
+        }
+    }
+
     char *exe_path = find_executable(argv[1]);
     if (!exe_path) fatal("cannot resolve executable for %s", argv[1]);
     char exe_dir_buf[PATH_MAX];

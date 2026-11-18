@@ -1,5 +1,6 @@
 // C interface of the Rust dxcpu engine (src/cpu).
 #pragma once
+#include <stdbool.h>
 #include <stdint.h>
 
 typedef struct dxcpu_engine dxcpu_engine;
@@ -7,7 +8,7 @@ typedef struct dxcpu_state dxcpu_state;
 
 enum { DXCPU_STOP = 0, DXCPU_STUB = 1, DXCPU_FAULT = 2, DXCPU_UNIMPLEMENTED = 3, DXCPU_HALT = 4 };
 enum { DXR_EAX, DXR_ECX, DXR_EDX, DXR_EBX, DXR_ESP, DXR_EBP, DXR_ESI, DXR_EDI, DXR_EIP, DXR_EFLAGS, DXR_FAULT_EIP,
-       DXR_FAULT_ADDR };
+       DXR_FAULT_ADDR, DXR_FS_BASE, DXR_GS_BASE };
 
 void dxcpu_set_guest_base(uint8_t *base);
 dxcpu_engine *dxcpu_engine_new(uint32_t stub_lo, uint32_t stub_hi);
@@ -40,5 +41,7 @@ double dxcpu_x87_pop(dxcpu_state *s);
 uint64_t dxcpu_icount(const dxcpu_state *s);
 uint32_t dxcpu_disasm(uint32_t addr, char *buf, uint32_t len);
 void dxcpu_print_stats(void);
+void dxcpu_set_ret_flags_live(bool on);
+void dxcpu_add_fresh_range(uint32_t lo, uint32_t hi); // self-modifying code: always decoded afresh // flags at ret may be read by the caller (hand-written code)
 bool dxcpu_code_changed(uint32_t addr, uint32_t len);
 void dxcpu_set_mapped_query(bool (*f)(uint32_t addr, uint32_t len));

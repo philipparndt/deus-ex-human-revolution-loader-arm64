@@ -1,6 +1,6 @@
-//! Differential tester for SSE/SSE2/SSE3/SSSE3/MMX: random instructions that
+//! Differential tester for SSE/SSE2/SSE3/SSSE3/SSE4.1/SSE4.2/MMX: random instructions that
 //! touch xmm/mm registers are executed one at a time in Unicorn (reference,
-//! CPU model Core2Duo = up to SSSE3) and in dxcpu's interpreter. GPRs, eflags,
+//! CPU model Nehalem = up to SSE4.2) and in dxcpu's interpreter. GPRs, eflags,
 //! XMM and MM registers (bit-exact), MXCSR control bits and memory are compared.
 //! Register and memory contents mix random bits with special float values
 //! (zeros, denormals, infinities, NaNs, small integers); MXCSR rounding mode,
@@ -35,7 +35,7 @@ unsafe extern "C" {
 const UC_ARCH_X86: i32 = 4;
 const UC_CTL_TB_REMOVE_CACHE_W: u32 = 1207959561; // UC_CTL_WRITE(UC_CTL_TB_REMOVE_CACHE, 2)
 const UC_CTL_CPU_MODEL_W: u32 = 1140850695; // UC_CTL_WRITE(UC_CTL_CPU_MODEL, 1)
-const UC_CPU_X86_CORE2DUO: i32 = 2;
+const UC_CPU_X86_NEHALEM: i32 = 15;
 const UC_MODE_32: i32 = 4;
 const UC_REGS: [i32; 8] = [19, 22, 24, 21, 30, 20, 29, 23]; // eax ecx edx ebx esp ebp esi edi
 const UC_EFLAGS: i32 = 25;
@@ -559,7 +559,7 @@ fn main() {
     let mut uc_raw = std::ptr::null_mut();
     unsafe {
         assert_eq!(uc_open(UC_ARCH_X86, UC_MODE_32, &mut uc_raw), 0);
-        assert_eq!(uc_ctl(uc_raw, UC_CTL_CPU_MODEL_W, UC_CPU_X86_CORE2DUO), 0);
+        assert_eq!(uc_ctl(uc_raw, UC_CTL_CPU_MODEL_W, UC_CPU_X86_NEHALEM), 0);
         assert_eq!(uc_mem_map_ptr(uc_raw, 0, MEM_SIZE, 7, mem_uc.as_mut_ptr() as *mut c_void), 0);
     }
     let uc = Uc(uc_raw);
@@ -759,6 +759,11 @@ fn main() {
                     if v & 0xffff_0000 != 0 {
                         ros.fault = true; // #GP on hardware; Rosetta accepts reserved bits
                     }
+                }
+                // ptest: Rosetta keeps AF/OF/PF/SF, hardware clears them (SDM); compare ZF/CF only
+                if insn.mnemonic() == Mnemonic::Ptest && !ros.fault {
+                    let zc = flags::ZF | flags::CF;
+                    ros.eflags = (ros.eflags & zc) | (mine.eflags & !zc);
                 }
                 // Rosetta flips the sign of a NaN subtrahend in hsub*/addsub* (subps etc. are fine)
                 let ros_nan_quirk = matches!(

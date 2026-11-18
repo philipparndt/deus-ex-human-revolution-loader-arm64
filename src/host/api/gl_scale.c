@@ -201,10 +201,52 @@ static char *rewrite_fp(const char *src, size_t len, size_t *out_len) {
     return out;
 }
 
+// DXH_GLPROG_STATS=<dir>: count ARB programs loaded, distinct sources and
+// deletions, and write each distinct source to <dir> (shader compile stutter).
+static struct { uint64_t *h; size_t n, cap; unsigned loads, deletes; const char *dir; bool init; pthread_mutex_t m; }
+    progstats = {.m = PTHREAD_MUTEX_INITIALIZER};
+
+static void progstats_load(GLenum target, const char *src, GLsizei len) {
+    pthread_mutex_lock(&progstats.m);
+    if (!progstats.init) progstats.init = true, progstats.dir = getenv("DXH_GLPROG_STATS");
+    if (!progstats.dir) {
+        pthread_mutex_unlock(&progstats.m);
+        return;
+    }
+    uint64_t h = 1469598103934665603ull; // FNV-1a
+    for (GLsizei i = 0; i < len; i++) h = (h ^ (uint8_t)src[i]) * 1099511628211ull;
+    h ^= target;
+    bool seen = false;
+    for (size_t i = 0; i < progstats.n && !seen; i++) seen = progstats.h[i] == h;
+    if (!seen) {
+        if (progstats.n == progstats.cap)
+            progstats.h = realloc(progstats.h, (progstats.cap = progstats.cap ? progstats.cap * 2 : 256) * sizeof h);
+        progstats.h[progstats.n++] = h;
+        char path[1024];
+        snprintf(path, sizeof path, "%s/%s-%016llx.txt", progstats.dir, target == GL_FRAGMENT_PROGRAM_ARB ? "fp" : "vp",
+                 (unsigned long long)h);
+        FILE *f = fopen(path, "w");
+        if (f) fwrite(src, 1, (size_t)len, f), fclose(f);
+    }
+    GLint bound = 0;
+    glGetProgramivARB(target, 0x8677 /* GL_PROGRAM_BINDING_ARB */, &bound);
+    if (++progstats.loads % 50 == 0 || !seen)
+        LOGI("gl-prog: %s program %d loaded (%s, %016llx): %u loads, %zu distinct, %u deleted",
+             target == GL_FRAGMENT_PROGRAM_ARB ? "fragment" : "vertex", bound, seen ? "seen before" : "new",
+             (unsigned long long)h, progstats.loads, progstats.n, progstats.deletes);
+    pthread_mutex_unlock(&progstats.m);
+}
+
+THUNK(glDeleteProgramsARB) {
+    if (progstats.dir) __atomic_fetch_add(&progstats.deletes, (unsigned)ARGI(0), __ATOMIC_RELAXED);
+    glDeleteProgramsARB(ARGI(0), ARGP(1));
+}
+
 THUNK(glProgramStringARB) {
     GLenum target = ARG(0), format = ARG(1);
     GLsizei len = (GLsizei)ARG(2);
     const char *src = ARGP(3);
+    if (src && len > 0) progstats_load(target, src, len);
     if (scale() > 1 && target == GL_FRAGMENT_PROGRAM_ARB && format == GL_PROGRAM_FORMAT_ASCII_ARB && src && len > 0) {
         size_t nl;
         char *nw = rewrite_fp(src, (size_t)len, &nl);

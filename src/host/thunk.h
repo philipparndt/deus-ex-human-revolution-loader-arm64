@@ -37,8 +37,13 @@ struct hostsym_def {
     static void mgl_impl_##sym(struct guest_regs *r);                                          \
     MGL_SECTION static const struct hostsym_def mglsym_##sym = {"_" #sym, mgl_impl_##sym, 0, 0}; \
     static void mgl_impl_##sym(__attribute__((unused)) struct guest_regs *r)
-extern bool mgl_enabled; // DXH_METAL=1
+extern bool mgl_enabled; // Metal renderer (default; DXH_METAL=0 draws with OpenGL)
 extern bool thunk_heartbeat_on; // host calls on the main thread call cpu_main_heartbeat
+// Optional hooks around every host call (Windows guests: SuspendThread parks a
+// thread at its next host call, GetThreadContext reads the registers it made
+// the call with). Set once at start-up, before guest threads exist.
+extern void (*thunk_enter_hook)(struct guest_regs *r);
+extern void (*thunk_exit_hook)(struct guest_regs *r);
 
 #define GDATA_AS(id, symname, size, init)                                                      \
     HOSTSYM_SECTION static const struct hostsym_def hostsym_data_##id = {symname, NULL, size, init}

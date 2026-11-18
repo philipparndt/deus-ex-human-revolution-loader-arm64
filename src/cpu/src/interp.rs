@@ -82,7 +82,9 @@ impl Engine {
     /// Run until eip == stop, eip enters the stub range, or an exit occurs.
     pub fn run(&mut self, st: &mut CpuState, stop: u32) -> Exit {
         let watch = watch_addr();
-        let mut watched = if watch != 0 { mem::r32(watch) } else { 0 };
+        // (the watched word may not be mapped yet: read as 0 until it is)
+        let wread = |a: u32| if mem::readable(a, 4) { mem::r32(a) } else { 0 };
+        let mut watched = if watch != 0 { wread(watch) } else { 0 };
         loop {
             let eip = st.eip;
             if eip == stop {
@@ -100,7 +102,7 @@ impl Engine {
             for insn in b.insns.iter() {
                 st.icount += 1;
                 let r = exec(self, st, insn);
-                if watch != 0 && mem::r32(watch) != watched {
+                if watch != 0 && wread(watch) != watched {
                     eprintln!(
                         "dxcpu watch: [{:#x}] {:#010x} -> {:#010x} by instruction at {:#x} (esp={:#x} eax={:#x} ecx={:#x} edx={:#x} ebx={:#x} esi={:#x} edi={:#x})",
                         watch, watched, mem::r32(watch), insn.ip32(), st.gpr[ESP], st.gpr[EAX], st.gpr[ECX], st.gpr[EDX], st.gpr[EBX], st.gpr[ESI], st.gpr[EDI]
@@ -117,7 +119,7 @@ impl Engine {
                         bp = mem::r32(bp);
                     }
                     eprintln!("dxcpu watch: frames {}", chain.join(" <- "));
-                    watched = mem::r32(watch);
+                    watched = wread(watch);
                 }
                 match r {
                     Ok(Step::Next) => {
@@ -208,6 +210,11 @@ pub fn write_reg(st: &mut CpuState, r: Register, v: u32) {
 #[inline]
 pub fn ea(st: &CpuState, insn: &Instruction) -> u32 {
     let mut a = insn.memory_displacement32();
+    match insn.segment_prefix() {
+        Register::FS if insn.mnemonic() != Mnemonic::Lea => a = a.wrapping_add(st.fs_base),
+        Register::GS if insn.mnemonic() != Mnemonic::Lea => a = a.wrapping_add(st.gs_base),
+        _ => {}
+    }
     let base = insn.memory_base();
     if base != Register::None {
         a = a.wrapping_add(read_reg(st, base));
@@ -1155,7 +1162,7 @@ fn is_string_form(insn: &Instruction) -> bool {
     ) || matches!(insn.op1_kind(), OpKind::MemorySegESI | OpKind::MemoryESEDI)
 }
 
-fn host_ticks() -> u64 {
+pub fn host_ticks() -> u64 {
     use std::time::Instant;
     // One epoch for the whole process: the TSC is a machine-wide clock and games
     // compare readings taken on different threads.

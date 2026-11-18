@@ -1,7 +1,9 @@
 # dxhost build.
 #
 #   make            -> build/x86_64/dxhost (Rosetta backend, feasibility check)
-#   make run        -> build and run Human Revolution natively (dxcpu), 3D at 2x with 1080p HUD
+#   make run        -> build and start the launcher (launcher/, all games)
+#   make run-hr     -> build and run Human Revolution natively (dxcpu, Metal renderer)
+#   make run-gl     -> the same with Apple's OpenGL, 3D at 2x with 1080p HUD
 #   make run-rosetta -> run Human Revolution with the Rosetta backend
 
 HR_APP ?= games/hr/Deus Ex Human Revolution - Directors Cut.app
@@ -11,8 +13,9 @@ CFLAGS := -std=gnu11 -O1 -g -Wall -Wextra -Wno-unused-parameter -Isrc/host
 # EXCLUDE: space-separated source paths to leave out (e.g. files under construction)
 EXCLUDE ?=
 HOST_SRCS := $(filter-out $(EXCLUDE),$(wildcard src/host/*.c) $(wildcard src/host/api/*.c) $(wildcard src/host/api/*.m) \
+	$(wildcard src/host/win/*.c) $(wildcard src/host/win/*.m) \
 	$(wildcard src/host/mtl/*.c) $(wildcard src/host/mgl/*.c) $(wildcard src/host/mgl/*.m))
-HOST_HDRS = $(wildcard src/host/*.h) $(wildcard src/host/api/*.h) $(wildcard src/host/mtl/*.h) $(wildcard src/host/mgl/*.h)
+HOST_HDRS = $(wildcard src/host/*.h) $(wildcard src/host/api/*.h) $(wildcard src/host/win/*.h) $(wildcard src/host/mtl/*.h) $(wildcard src/host/mgl/*.h)
 # The Metal renderer is written with ARC.
 OBJC_ARC = $(if $(findstring /mgl/,$@),-fobjc-arc,-fno-objc-arc)
 
@@ -25,7 +28,7 @@ ROSETTA_LDFLAGS := -arch x86_64 -Wl,-no_pie -Wl,-pagezero_size,0x1000 -Wl,-image
 	-Wl,-segaddr,__GUEST,0x4000 -Wl,-segprot,__GUEST,rwx,rwx \
 	-framework CoreFoundation -framework Foundation -framework AppKit -framework OpenGL \
 	-framework Carbon -framework IOKit -framework CoreAudio -framework AudioToolbox -framework OpenAL \
-	-framework GameKit -framework StoreKit -framework AVFoundation -framework ScriptingBridge -lffi -framework Metal -framework QuartzCore -framework Vision
+	-framework GameKit -framework StoreKit -framework AVFoundation -framework ScriptingBridge -lffi -framework Metal -framework QuartzCore -framework Vision -framework ImageIO -framework UniformTypeIdentifiers
 
 GUEST_LIBS := $(ROSETTA_DIR)/guest/libstdc++-i386.a $(ROSETTA_DIR)/guest/libunwind-i386.a \
 	$(ROSETTA_DIR)/guest/libfast-i386.o
@@ -77,7 +80,7 @@ NATIVE_LDFLAGS := -arch arm64 -L$(UNICORN)/lib -lunicorn -Wl,-rpath,$(UNICORN)/l
 	-framework CoreFoundation -framework Foundation -framework AppKit -framework OpenGL \
 	-framework Carbon -framework IOKit -framework CoreAudio -framework AudioToolbox -framework OpenAL \
 	-framework GameKit -framework StoreKit -framework AVFoundation -framework ScriptingBridge -lffi \
-	-framework Metal -framework QuartzCore -framework Vision
+	-framework Metal -framework QuartzCore -framework Vision -framework ImageIO -framework UniformTypeIdentifiers
 NATIVE_GUEST_LIBS := $(NATIVE_DIR)/guest/libstdc++-i386.a $(NATIVE_DIR)/guest/libunwind-i386.a \
 	$(NATIVE_DIR)/guest/libfast-i386.o
 
@@ -140,21 +143,22 @@ comma := ,
 # rendered at RENDER_SCALE times that, the HUD keeps its 1080p layout.
 RENDER_SCALE ?= 2
 
-# offline: play without the Steam client (make run STEAM=online uses it)
+# offline: play without the Steam client (make run-hr STEAM=online uses it)
 STEAM ?= offline
 
-run: native-dxcpu
-	DXH_STEAM=$(STEAM) DXH_RENDER_SCALE=$(RENDER_SCALE) $(DXCPU_DIR)/dxhost "$(HR_APP)"
-
-# Metal renderer (docs/METAL.md, in development); render scale is not supported there yet.
+# Metal renderer (default, docs/METAL.md); render scale is not supported there yet.
 # Turns off the game's own prewarm shader logging (its PrewarmShaderLogDisabled
 # preference): it checks the log files thousands of times while an area streams in,
 # a large part of the stutter at that moment. Set it back to 0 in the preferences
 # to log again.
 HR_PREFS ?= $(HOME)/Library/Application Support/Feral Interactive/Deus Ex Human Revolution - Directors Cut/Preferences Data
-run-metal: native-dxcpu
+run-hr run-metal: native-dxcpu
 	@[ ! -f "$(HR_PREFS)" ] || { sed -i.bak 's/"PrewarmShaderLogDisabled" type="integer">0/"PrewarmShaderLogDisabled" type="integer">1/' "$(HR_PREFS)" && rm -f "$(HR_PREFS).bak"; }
-	DXH_METAL=1 DXH_STEAM=$(STEAM) $(DXCPU_DIR)/dxhost "$(HR_APP)"
+	DXH_STEAM=$(STEAM) $(DXCPU_DIR)/dxhost "$(HR_APP)"
+
+# Apple's OpenGL with the render scale.
+run-gl: native-dxcpu
+	DXH_METAL=0 DXH_STEAM=$(STEAM) DXH_RENDER_SCALE=$(RENDER_SCALE) $(DXCPU_DIR)/dxhost "$(HR_APP)"
 
 # Compile every shader program the Metal renderer has seen in earlier runs (and the
 # *.txt program dumps in METAL_DUMPS, e.g. a DXH_METAL_DUMP directory) into its cache,
@@ -178,7 +182,60 @@ build/tools/arb2msl-test: tools/arb2msl/compile_test.m src/host/mtl/arb2msl.c sr
 	@mkdir -p $(dir $@)
 	$(CC) $(ARB2MSL_FLAGS) src/host/mtl/arb2msl.c $< -o $@
 
+# --- 64-bit guests (Mankind Divided): dxcpu x86_64 core, no Rosetta ---------------------
+#   make md        -> build/arm64-x64/dxhost64 + guest libc++ (build/guest64/lib)
+#   make run-md    -> start Mankind Divided
+MD_APP ?= games/md/Deus Ex Mankind Divided.app
+X64_DIR := build/arm64-x64
+X64_SRCS := $(wildcard src/host64/*.c)
+X64_OBJS := $(patsubst src/%,$(X64_DIR)/%.o,$(X64_SRCS)) $(X64_DIR)/host64/asm.S.o
+X64_LDFLAGS := -framework CoreFoundation -framework Foundation -framework CoreVideo -framework CoreGraphics -framework OpenGL -framework IOSurface -lffi -lobjc
+
+md: $(X64_DIR)/dxhost64 build/guest64/lib/libc++.1.dylib
+
+build/guest64/lib/libc++.1.dylib:
+	tools/build_guest_libcxx64.sh
+
+$(X64_DIR)/dxhost64: $(X64_OBJS) $(DXCPU_LIB)
+	$(CC) $(X64_LDFLAGS) $^ -o $@
+
+$(X64_DIR)/host64/%.c.o: src/host64/%.c src/host64/x64.h
+	@mkdir -p $(dir $@)
+	$(CC) -std=gnu11 -O1 -g -Wall -Wextra -Wno-unused-parameter -c $< -o $@
+
+$(X64_DIR)/host64/asm.S.o: src/host64/asm.S
+	@mkdir -p $(dir $@)
+	$(CC) -c $< -o $@
+
+run-md: md
+	$(X64_DIR)/dxhost64 "$(MD_APP)"
+
 clean:
 	rm -rf build
 
-.PHONY: all native native-dxcpu run run-metal metal-precompile run-rosetta clean arb2msl-tools
+.PHONY: all native native-dxcpu run run-hr run-metal run-gl metal-precompile run-rosetta clean arb2msl-tools
+
+# --- Launcher (launcher/, SwiftUI app) ---------------------------------------
+#   make launcher            -> build/launcher/DeusExLauncher.app
+#   make run / run-launcher  -> build and start it (HR itself: make run-hr)
+#   make launcher-dry-run    -> print detection and the start/download commands
+LAUNCHER_APP := build/launcher/DeusExLauncher.app
+LAUNCHER_BIN := $(LAUNCHER_APP)/Contents/MacOS/DeusExLauncher
+LAUNCHER_SRCS := $(wildcard launcher/Sources/DeusExLauncher/*.swift) launcher/Package.swift launcher/Info.plist
+
+launcher: $(LAUNCHER_BIN)
+
+$(LAUNCHER_BIN): $(LAUNCHER_SRCS)
+	swift build -c release --package-path launcher --scratch-path build/launcher/swift
+	@mkdir -p $(LAUNCHER_APP)/Contents/MacOS
+	cp launcher/Info.plist $(LAUNCHER_APP)/Contents/Info.plist
+	cp build/launcher/swift/release/DeusExLauncher $@
+	codesign --force -s - $(LAUNCHER_APP)
+
+run run-launcher: launcher
+	DXL_REPO="$(CURDIR)" "$(LAUNCHER_BIN)"
+
+launcher-dry-run: launcher
+	DXL_REPO="$(CURDIR)" "$(LAUNCHER_BIN)" --dry-run
+
+.PHONY: launcher run-launcher launcher-dry-run

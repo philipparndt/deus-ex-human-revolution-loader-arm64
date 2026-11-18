@@ -1,7 +1,7 @@
 # Metal renderer design (GL → Metal)
 
 Goal: draw the game through Metal instead of Apple's OpenGL, behind
-`DXH_METAL=1` until it is on par. Why:
+`DXH_METAL` (the default now; `DXH_METAL=0` draws with Apple's OpenGL). Why:
 
 - **Stutter.** Apple's GL-on-Metal compiles every shader + render state
   combination at its first draw (~10 ms each) and keeps nothing between runs,
@@ -64,7 +64,7 @@ generated fragment epilogue (function constants), and a fixed-function
 ## Architecture
 
 New module `src/host/mgl/` implements the ~80 used entry points on Metal. With
-`DXH_METAL=1` the GL thunks call `mgl_*` instead of the system GL; everything
+the Metal renderer on (default) the GL thunks call `mgl_*` instead of the system GL; everything
 else (guest, CGL context creation API) stays the same.
 
 **State.** One GL state struct per context: bound programs and their env/local

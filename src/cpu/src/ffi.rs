@@ -177,6 +177,8 @@ pub extern "C" fn dxcpu_get_reg(st: *const CpuState, idx: u32) -> u32 {
         9 => st.eflags,
         10 => st.fault_eip,
         11 => st.fault_addr,
+        12 => st.fs_base,
+        13 => st.gs_base,
         _ => 0,
     }
 }
@@ -188,6 +190,8 @@ pub extern "C" fn dxcpu_set_reg(st: *mut CpuState, idx: u32, v: u32) {
         0..=7 => st.gpr[idx as usize] = v,
         8 => st.eip = v,
         9 => st.eflags = v,
+        12 => st.fs_base = v,
+        13 => st.gs_base = v,
         _ => {}
     }
 }
@@ -249,4 +253,18 @@ pub extern "C" fn dxcpu_print_stats() {
         let m: iced_x86::Mnemonic = unsafe { std::mem::transmute(*i as u16) };
         eprintln!("  fallback {:>12} x {:?}", c, m);
     }
+}
+
+/// Keep the arithmetic flags live at `ret` (see jit::RET_FLAGS_LIVE). Call
+/// before the first translation.
+#[unsafe(no_mangle)]
+pub extern "C" fn dxcpu_set_ret_flags_live(on: bool) {
+    crate::jit::RET_FLAGS_LIVE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Code in [lo, hi) is decoded and interpreted afresh every time it runs
+/// (self-modifying code in writable sections, see jit::FRESH_RANGES).
+#[unsafe(no_mangle)]
+pub extern "C" fn dxcpu_add_fresh_range(lo: u32, hi: u32) {
+    crate::jit::add_fresh_range(lo, hi);
 }

@@ -1,4 +1,5 @@
 #include "macho.h"
+#include "pe.h"
 
 #include "log.h"
 #include "strmap.h"
@@ -280,8 +281,7 @@ const char *macho_describe_addr(gaddr_t addr, char *buf, size_t len) {
             snprintf(buf, len, "%s+%#x", base ? base + 1 : img->path, addr - img->slide);
         return buf;
     }
-    snprintf(buf, len, "%#x", addr);
-    return buf;
+    return pe_describe_addr(addr, buf, len); // Windows guests (or just the address)
 }
 
 // ---------------------------------------------------------------------------

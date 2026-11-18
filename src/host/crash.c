@@ -43,13 +43,42 @@ static void dump_code(gaddr_t eip) {
     LOGE("  code at %#x: %s", eip, hex);
 }
 
+// DXH_CRASH_DUMP=addr:len[,addr:len...]: hex dumps of guest memory in the crash report
+static void crash_dumps(void) {
+    const char *spec = getenv("DXH_CRASH_DUMP");
+    while (spec && *spec) {
+        char *end;
+        uint32_t a = (uint32_t)strtoul(spec, &end, 0), n = 64;
+        if (*end == ':') n = (uint32_t)strtoul(end + 1, &end, 0);
+        for (uint32_t o = 0; o < n && gmem_is_mapped(a + o, 16); o += 16) {
+            char hex[64] = {0}, txt[17] = {0};
+            for (int i = 0; i < 16; i++) {
+                uint8_t b = gread8(a + o + (uint32_t)i);
+                snprintf(hex + 3 * i, 4, "%02x ", b);
+                txt[i] = b >= 32 && b < 127 ? (char)b : '.';
+            }
+            LOGE("  dump %08x: %s %s", a + o, hex, txt);
+        }
+        spec = strchr(end, ',');
+        if (spec) spec++;
+    }
+}
+
 static void guest_backtrace(uint32_t esp, uint32_t ebp) {
     char buf[256];
+    crash_dumps();
     if (readable(esp) && readable(esp + 60)) {
         LOGE("stack at esp:");
         for (int i = 0; i < 16; i += 4)
             LOGE("  %08x: %08x %08x %08x %08x", esp + 4 * i, gread32(esp + 4 * i), gread32(esp + 4 * i + 4),
                  gread32(esp + 4 * i + 8), gread32(esp + 4 * i + 12));
+        // the call that led here (e.g. a call through a null pointer)
+        gaddr_t ret = gread32(esp);
+        if (ret > 16 && gmem_is_mapped(ret - 16, 16)) {
+            char hex[64] = {0};
+            for (int i = 0; i < 16; i++) snprintf(hex + 3 * i, 4, "%02x ", gread8(ret - 16 + (uint32_t)i));
+            LOGE("  code before [esp] (%#x): %s", ret, hex);
+        }
     }
     LOGE("guest frames (ebp chain):");
     for (int i = 0; i < 32 && ebp && readable(ebp) && readable(ebp + 4); i++) {

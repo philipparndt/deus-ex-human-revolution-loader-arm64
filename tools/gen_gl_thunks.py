@@ -38,7 +38,7 @@ EXTRA = [
 # Hand-written in gl_special.c (still get a prototype in gl_gen.h).
 SPECIAL = {
     "glGetString", "glGetStringi", "glShaderSource", "glTransformFeedbackVaryings",
-    "glGetUniformIndices", "glMultiDrawElements", "glGetPointerv", "glGetBufferPointerv",
+    "glGetUniformIndices", "glMultiDrawElements", "glDrawArrays", "glDeleteProgramsARB", "glGetPointerv", "glGetBufferPointerv",
     "glBindBuffer", "glBindBufferARB", "glBindBufferBase", "glBindBufferRange", "glBindVertexArray", "glDeleteBuffers",
     "glDeleteVertexArrays", "glMapBuffer", "glMapBufferRange", "glUnmapBuffer",
     "glFlushMappedBufferRange", "glFlushMappedBufferRangeAPPLE", "glBufferParameteriAPPLE",

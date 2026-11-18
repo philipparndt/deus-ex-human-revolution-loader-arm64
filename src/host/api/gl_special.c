@@ -780,6 +780,45 @@ THUNK(glMultiDrawElements) {
     if (idx != stack) free(idx);
 }
 
+// DXH_GLDRAW_MS=<ms>: log draws that take longer, with the state that decides
+// their cost (vertex source, program, framebuffer, viewport). With
+// DXH_GLDRAW_SYNC=1 each draw first waits for the GPU (glFinish), so the log
+// tells waiting for earlier GPU work apart from the cost of the draw itself.
+THUNK(glDrawArrays) {
+    static int slow_ms = -1, sync;
+    static int logged;
+    if (slow_ms < 0) {
+        const char *e = getenv("DXH_GLDRAW_MS");
+        slow_ms = e ? atoi(e) : 0;
+        sync = getenv("DXH_GLDRAW_SYNC") != NULL;
+    }
+    if (!slow_ms) {
+        glDrawArrays(ARG(0), ARGI(1), ARGI(2));
+        return;
+    }
+    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (sync) glFinish();
+    uint64_t t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    glDrawArrays(ARG(0), ARGI(1), ARGI(2));
+    uint64_t t2 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (t2 - t0 < (uint64_t)slow_ms * 1000000 || logged >= 200) return;
+    logged++;
+    GLint abuf = 0, vao = 0, fbo = 0, prog = 0, vp[4] = {0}, vprog = 0, fprog = 0, tex0 = 0;
+    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &abuf);
+    glGetIntegerv(0x85B5 /* GL_VERTEX_ARRAY_BINDING_APPLE */, &vao);
+    glGetIntegerv(0x8CA6 /* GL_FRAMEBUFFER_BINDING */, &fbo);
+    glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+    glGetIntegerv(GL_VIEWPORT, vp);
+    glGetProgramivARB(0x8620 /* GL_VERTEX_PROGRAM_ARB */, 0x8677 /* GL_PROGRAM_BINDING_ARB */, &vprog);
+    glGetProgramivARB(0x8804 /* GL_FRAGMENT_PROGRAM_ARB */, 0x8677, &fprog);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex0);
+    GLboolean client = glIsEnabled(0x8074 /* GL_VERTEX_ARRAY */);
+    LOGI("gl: slow glDrawArrays(mode %u, first %d, count %d): %.1f ms%s%.1f ms; array buffer %d vao %d client "
+         "arrays %d, program %d arb %d/%d, fbo %d viewport %dx%d, texture %d",
+         ARG(0), ARGI(1), ARGI(2), (t2 - t1) / 1e6, sync ? " after glFinish " : " (sync off) ", (t1 - t0) / 1e6,
+         abuf, vao, client, prog, vprog, fprog, fbo, vp[2], vp[3], tex0);
+}
+
 // --- sync objects --------------------------------------------------------------------
 // GLsync is a host pointer; the guest gets a small reusable integer handle.
 static pthread_mutex_t sync_lock = PTHREAD_MUTEX_INITIALIZER;

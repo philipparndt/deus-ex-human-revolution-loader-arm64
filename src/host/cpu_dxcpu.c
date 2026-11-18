@@ -30,6 +30,7 @@ struct dthread {
     bool in_thunk;
     uint32_t esp_hint;
     gaddr_t stack_lo, stack_hi;
+    gaddr_t fs_base; // Windows guests: TEB
     // watchdog: the host call this thread is in (guest registers at the call)
     struct guest_regs *volatile call;
     pthread_t self;
@@ -131,6 +132,7 @@ static void ensure_depth(int depth) {
         if (warm_on && depth == 0 && t->is_main) dxcpu_engine_warm(t->eng[0], "main");
         else if (warm_on && depth == 0 && t->warm_name[0]) dxcpu_engine_warm(t->eng[0], t->warm_name);
         t->st[depth] = dxcpu_state_new();
+        if (t->fs_base) dxcpu_set_reg(t->st[depth], DXR_FS_BASE, t->fs_base);
     }
 }
 
@@ -184,6 +186,16 @@ gaddr_t cpu_make_stub(uint32_t id) {
 void cpu_set_thread_stack(gaddr_t lo, gaddr_t hi) {
     cur()->stack_lo = lo;
     cur()->stack_hi = hi;
+}
+
+void cpu_windows_guest(void) { dxcpu_set_ret_flags_live(true); }
+void cpu_fresh_code_range(gaddr_t lo, gaddr_t hi) { dxcpu_add_fresh_range(lo, hi); }
+
+void cpu_set_thread_fs(gaddr_t base) {
+    struct dthread *t = cur();
+    t->fs_base = base;
+    for (int i = 0; i < MAX_DEPTH; i++)
+        if (t->st[i]) dxcpu_set_reg(t->st[i], DXR_FS_BASE, base);
 }
 
 void cpu_get_thread_stack(gaddr_t *lo, gaddr_t *hi) {

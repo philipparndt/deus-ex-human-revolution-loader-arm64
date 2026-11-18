@@ -75,7 +75,7 @@ void thunks_init(void) {
     size_t n = defs ? size / sizeof *defs : 0;
     size_t nfn = 0, ndata = 0, nmgl = 0;
     const char *me = getenv("DXH_METAL");
-    mgl_enabled = me && atoi(me) > 0;
+    mgl_enabled = !me || atoi(me) > 0; // Metal unless DXH_METAL=0
     const struct hostsym_def *mdefs =
         mgl_enabled ? (const struct hostsym_def *)getsectiondata(&_mh_execute_header, "__DATA", "__dxmgl", &msize) : NULL;
     size_t nm = mdefs ? msize / sizeof *mdefs : 0;
@@ -276,6 +276,8 @@ static void thunk_stats_init(void) {
 // queue items. Whether this is the main thread is only looked up when there is
 // such work (a thread-specific read on every call is measurable).
 bool thunk_heartbeat_on; // set by the CPU backend when its watchdog runs
+void (*thunk_enter_hook)(struct guest_regs *r);
+void (*thunk_exit_hook)(struct guest_regs *r);
 static inline void main_thread_work(void) {
     if (__builtin_expect(!thunk_heartbeat_on && !atomic_load_explicit(&mainq_pending, memory_order_relaxed), 1)) return;
     uintptr_t v = (uintptr_t)pthread_getspecific(main_key); // 0 unset, 1 no, 2 yes
@@ -306,7 +308,9 @@ void host_dispatch(struct guest_regs *r) {
             if (id == trace_id) trace_note(id, r);
             if (spikes_on) spikes_thunk_enter(id, r);
             if (atomic_load_explicit(&stall_capturing, memory_order_relaxed)) stall_capture_call(id, r);
+            if (thunk_enter_hook) thunk_enter_hook(r);
             thunks[id].fn(r);
+            if (thunk_exit_hook) thunk_exit_hook(r);
             if (spikes_on) spikes_thunk_exit();
             atomic_fetch_add_explicit(&thunk_ticks[id], mach_absolute_time() - t0, memory_order_relaxed);
             if (slow_ns) {
@@ -327,6 +331,11 @@ void host_dispatch(struct guest_regs *r) {
          gread32(r->esp + 12), gread32(r->esp + 16), gread32(r->esp));
     if (spikes_on) spikes_thunk_enter(id, r);
     if (__builtin_expect(atomic_load_explicit(&stall_capturing, memory_order_relaxed), 0)) stall_capture_call(id, r);
-    thunks[id].fn(r);
+    if (__builtin_expect(thunk_enter_hook != NULL, 0)) {
+        thunk_enter_hook(r);
+        thunks[id].fn(r);
+        thunk_exit_hook(r);
+    } else
+        thunks[id].fn(r);
     if (spikes_on) spikes_thunk_exit();
 }

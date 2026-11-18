@@ -72,7 +72,7 @@ THUNK(glDeleteFencesAPPLE) { glDeleteFencesAPPLE((GLsizei)ARG(0), (const GLuint 
 // glDeleteFramebuffers: gl_special.c (gl3.h)
 THUNK(glDeleteProgram) { glDeleteProgram((GLuint)ARG(0)); } // gl3.h
 THUNK(glDeleteProgramPipelines) { glDeleteProgramPipelines((GLsizei)ARG(0), (const GLuint *)ARGP(1)); } // gl3.h
-THUNK(glDeleteProgramsARB) { glDeleteProgramsARB((GLsizei)ARG(0), (const GLuint *)ARGP(1)); } // glext.h
+// glDeleteProgramsARB: gl_special.c (glext.h)
 THUNK(glDeleteQueries) { glDeleteQueries((GLsizei)ARG(0), (const GLuint *)ARGP(1)); } // gl3.h
 // glDeleteRenderbuffers: gl_special.c (gl3.h)
 // glDeleteRenderbuffersEXT: gl_special.c (glext.h)
@@ -90,7 +90,7 @@ THUNK(glDisableClientState) { glDisableClientState((GLenum)ARG(0)); } // gl.h
 THUNK(glDisableIndexedEXT) { glDisableIndexedEXT((GLenum)ARG(0), (GLuint)ARG(1)); } // glext.h
 THUNK(glDisableVertexAttribArray) { glDisableVertexAttribArray((GLuint)ARG(0)); } // gl3.h
 THUNK(glDisablei) { glDisablei((GLenum)ARG(0), (GLuint)ARG(1)); } // gl3.h
-THUNK(glDrawArrays) { glDrawArrays((GLenum)ARG(0), (GLint)ARG(1), (GLsizei)ARG(2)); } // gl3.h
+// glDrawArrays: gl_special.c (gl3.h)
 THUNK(glDrawArraysInstanced) { glDrawArraysInstanced((GLenum)ARG(0), (GLint)ARG(1), (GLsizei)ARG(2), (GLsizei)ARG(3)); } // gl3.h
 THUNK(glDrawBuffer) { glDrawBuffer((GLenum)ARG(0)); } // gl3.h
 THUNK(glDrawBuffers) { glDrawBuffers((GLsizei)ARG(0), (const GLenum *)ARGP(1)); } // gl3.h

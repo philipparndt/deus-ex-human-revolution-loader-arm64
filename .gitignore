@@ -9,3 +9,6 @@ experiments/rosetta32/test32
 src/cpu/target/
 docs/analysis/*
 !docs/analysis/README.md
+
+/.claude/
+/autoplay-out/

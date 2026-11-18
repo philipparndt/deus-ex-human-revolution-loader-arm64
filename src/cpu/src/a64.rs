@@ -42,6 +42,13 @@ pub struct Fixup {
     kind: u8, // 0 = b/bl imm26, 1 = b.cond/cbz imm19, 2 = tbz imm14
 }
 
+impl Fixup {
+    /// Instruction index of the branch.
+    pub fn position(&self) -> usize {
+        self.pos
+    }
+}
+
 impl Asm {
     pub fn new() -> Self {
         Asm { code: Vec::with_capacity(256) }

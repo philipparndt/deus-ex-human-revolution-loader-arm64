@@ -73,13 +73,46 @@ Install the Mac version of the game with Steam (or `steamcmd` with
 
 ```sh
 build/arm64-dxcpu/dxhost "/path/to/Deus Ex Human Revolution - Directors Cut.app"
+make run-hr         # the same for games/hr (HR_APP=... for another copy)
+make run-md         # Mankind Divided (games/md, MD_APP=...)
 ```
+
+### Launcher
+
+`make run` builds and starts the launcher (`launcher/`, a SwiftUI app,
+`build/launcher/DeusExLauncher.app`; `make launcher` only builds it). It lists
+all Deus Ex games by year (GOTY, Invisible War, Human Revolution DC, The Fall,
+Mankind Divided) with install state, loader state and ownership, starts them
+and shows whether they are still running (also instances started elsewhere).
+
+- Start: HR runs `make run-hr` with the chosen copy, MD
+  `build/arm64-x64/dxhost64 <app> -ApplePersistenceIgnoreState YES` (after
+  `make md`), DX GOTY `dxhost DeusEx.exe` in its `System` folder (after
+  `make native-dxcpu`; building first can be turned off). Games run in their own
+  session and keep running when the launcher quits. Output goes to
+  `~/Library/Logs/DeusExLauncher/<game>-<time>.log`.
+- Installs: Steam libraries (`steamapps/libraryfolders.vdf`,
+  `appmanifest_<id>.acf`) and the copies under `games/`. MD starts from the
+  Steam install when there is one (updates, language packs), HR from `games/hr`;
+  both are settings.
+- Ownership without a Web API key, from the local Steam files of the account in
+  `config/loginusers.vdf`: an app ticket in `localconfig.vdf`, an appmanifest
+  whose `LastOwner` is that account ("owned"), else the app list in
+  `localconfig.vdf` or cached library artwork ("probably"), else "unknown".
+- Download: Mac games through the Steam client (`steam://install/<id>`) or
+  steamcmd; Windows games with steamcmd
+  (`+@sSteamCmdForcePlatformType windows +force_install_dir <dir> +login <account> +app_update <id> validate +quit`)
+  in Terminal, where steamcmd asks for password and Steam Guard. The launcher
+  stores no login data.
+- Settings (Cmd-,): repo, games folder, Steam folder, steamcmd, log folder.
+- `make launcher-dry-run` prints the detection and every start and download
+  command without running anything.
 
 Useful environment variables:
 
 | Variable | Effect |
 | --- | --- |
-| `DXH_STEAM=offline\|online` | offline: never use the Steam client (`make run` default); online: always; unset: offline only if Steam is not running |
+| `DXH_STEAM=offline\|online` | offline: never use the Steam client (`make run-hr` default); online: always; unset: offline only if Steam is not running |
 | `DXH_LOG=0..3`, `DXH_LOG_FILE=path` | log level (3 = trace every host call) and log file; `kill -USR1/-USR2 <pid>` toggles tracing at runtime |
 | `DXH_LANGUAGE=german` | override the game language |
 | `DXH_FPS=5` | frames/s, worst frame and frames over 33 ms every 5 s |
@@ -90,11 +123,20 @@ Useful environment variables:
 | `DXH_GL_REALMAP=1` | map write-only GL buffers in the driver again (default: upload written ranges, no GPU wait) |
 | `DXH_WINDUMP=1` | log all windows' visibility after window operations |
 | `DXH_NO_PATCHES=1` | do not apply the game fixes in `src/host/patches.c` |
-| `DXH_METAL=1` | draw with the Metal renderer (`make run-metal`, see `docs/METAL.md`) |
+| `DXH_METAL=0` | draw with Apple's OpenGL instead of the Metal renderer (the default, see `docs/METAL.md`; `make run-gl`) |
 | `DXH_METAL_CACHE=path\|0` | Metal shader cache, recorded programs and pipelines (default `~/Library/Caches/dxhost/mgl`; `0` = off); `make metal-precompile` compiles everything recorded into it |
 | `DXH_METAL_WARM=0` | no background warm-up of the recorded programs and pipelines at start |
 | `DXH_METAL_WAIT=1` | draws wait for shaders and pipelines still compiling (like OpenGL) instead of being skipped |
 | `DXH_DEBUGMENU=1` | show the developers' map selector in the main menu and the debug menu entry in the pause menu (see below) |
+
+Mankind Divided (`build/arm64-x64/dxhost64`, `src/host64/steam.c`):
+
+| Variable | Effect |
+| --- | --- |
+| `DX64_STEAM=auto\|offline\|online` | auto (default): offline when the Steam client is not running; offline: never talk to Steam; online: always. Online sessions continue offline if Steam quits or restarts while the game runs |
+| `DX64_STEAM_LANGUAGE=german` | game language (default: the Steam language setting of the game, from its app manifest) |
+| `DX64_STEAMID=<SteamID64>`, `DX64_STEAM_PERSONA=<name>` | offline identity (default: the most recent Steam login of this Mac, `config/loginusers.vdf`) |
+| `DX64_STEAM_TRACE=1\|2` | log the first call of each Steam method / every call |
 
 Native CPU core (`build/arm64-dxcpu`):
 

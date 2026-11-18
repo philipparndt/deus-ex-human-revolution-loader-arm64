@@ -813,6 +813,44 @@ fn decode_at(ip: u32) -> Instruction {
     }
 }
 
+/// Flags at a `ret` may be read by the caller. Compiled code never does that
+/// (the ABI does not preserve flags across calls), hand-written assembly can:
+/// e.g. the aPLib depacker of PECompact returns its "next bit" in CF. Off by
+/// default (macOS game code is compiled); Windows guests turn it on
+/// (dxcpu_set_ret_flags_live) since their executables are often packed.
+pub static RET_FLAGS_LIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[inline]
+fn ret_flags_live() -> bool {
+    RET_FLAGS_LIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Guest ranges whose code is decoded afresh and interpreted every time it runs:
+/// writable sections that hold self-modifying code (Unreal's Fire.dll patches
+/// the instructions of its water and fire effects in .data). Translations would
+/// go stale without the host noticing the writes.
+static FRESH_RANGES: [std::sync::atomic::AtomicU64; 256] = [const { std::sync::atomic::AtomicU64::new(0) }; 256];
+static FRESH_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn add_fresh_range(lo: u32, hi: u32) {
+    let i = FRESH_COUNT.load(std::sync::atomic::Ordering::Acquire);
+    if i < FRESH_RANGES.len() && hi > lo {
+        FRESH_RANGES[i].store((hi as u64) << 32 | lo as u64, std::sync::atomic::Ordering::Release);
+        FRESH_COUNT.store(i + 1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[inline]
+pub fn in_fresh_range(eip: u32) -> bool {
+    let n = FRESH_COUNT.load(std::sync::atomic::Ordering::Acquire);
+    for r in &FRESH_RANGES[..n] {
+        let v = r.load(std::sync::atomic::Ordering::Relaxed);
+        if eip >= v as u32 && eip < (v >> 32) as u32 {
+            return true;
+        }
+    }
+    false
+}
+
 /// True if the code at `eip` overwrites all arithmetic flags before reading
 /// any of them (looking at a few straight-line instructions).
 fn flags_dead_at(eip: u32) -> bool {
@@ -842,7 +880,11 @@ fn flags_dead_from(eip: u32, mut pending: u32) -> bool {
         }
         if insn.flow_control() != FlowControl::Next {
             // not preserved across calls and returns (see flags_live_after)
-            return matches!(insn.flow_control(), FlowControl::Call | FlowControl::IndirectCall | FlowControl::Return);
+            return match insn.flow_control() {
+                FlowControl::Call | FlowControl::IndirectCall => true,
+                FlowControl::Return => !ret_flags_live(),
+                _ => false,
+            };
         }
         ip = insn.next_ip32();
     }
@@ -873,8 +915,11 @@ fn flags_live_after(insns: &[Instruction], i: usize) -> bool {
         if insn.flow_control() != FlowControl::Next {
             // Calls and returns: the arithmetic flags are not preserved across
             // calls (x86 ABI), callee and caller set them before reading any.
-            if matches!(insn.flow_control(), FlowControl::Call | FlowControl::IndirectCall | FlowControl::Return) {
+            if matches!(insn.flow_control(), FlowControl::Call | FlowControl::IndirectCall) {
                 return false;
+            }
+            if insn.flow_control() == FlowControl::Return {
+                return ret_flags_live();
             }
             // Direct jump: look at the target (it usually sets the flags before
             // reading any). Anything else: live.
@@ -1708,6 +1753,13 @@ impl Translator {
         }
         if mem {
             self.ea(insn);
+        }
+        // The code below compares (NaN, stack checks) and so clobbers NZCV: lazy
+        // flags held there go to ctx first. x86 code may well branch on flags set
+        // before an x87 store (Unreal's Render.dll: `or al, bl; fstp [m]; jne`).
+        if self.nzcv.is_some() && m != Emms {
+            self.flush_flags();
+            self.nzcv = None;
         }
         self.ensure_xbase();
         if m == Emms {
@@ -4380,6 +4432,39 @@ impl JitEngine {
     // stack setup ran on every JitEngine::run, i.e. every thunk call.
     #[inline(never)]
     #[cold]
+    /// Interpret code in a fresh range (see FRESH_RANGES), decoding every
+    /// instruction from memory, until eip leaves it. Some(exit) on a fault.
+    fn run_fresh(&mut self, ctx: &mut JitCtx, stop: u32) -> Option<Exit> {
+        ctx.materialize();
+        let mut st = unsafe { *ctx.state };
+        st.gpr = ctx.gpr;
+        st.eip = ctx.eip;
+        st.eflags = ctx.eflags;
+        let mut fault = None;
+        while st.eip != stop && !(st.eip >= self.jit.stub_lo && st.eip < self.jit.stub_hi) && in_fresh_range(st.eip) {
+            if !mem::readable(st.eip, 1) {
+                st.fault_addr = st.eip;
+                fault = Some(Exit::Fault);
+                break;
+            }
+            let insn = decode_at(st.eip);
+            st.icount += 1;
+            match interp::exec(&mut self.interp, &mut st, &insn) {
+                Ok(Step::Next) => st.eip = insn.next_ip32(),
+                Ok(Step::Jump) => {}
+                Err(e) => {
+                    fault = Some(e);
+                    break;
+                }
+            }
+        }
+        unsafe { *ctx.state = st };
+        ctx.gpr = st.gpr;
+        ctx.eip = st.eip;
+        ctx.eflags = st.eflags;
+        fault
+    }
+
     fn verify_interp(&mut self, ctx: &mut JitCtx) -> Option<Expected> {
         ctx.materialize();
         let mut st = unsafe { *ctx.state };
@@ -4468,6 +4553,12 @@ impl JitEngine {
             }
             if STATS_ON.load(std::sync::atomic::Ordering::Relaxed) {
                 DISPATCH_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            if in_fresh_range(ctx.eip) {
+                if let Some(e) = self.run_fresh(&mut ctx, stop) {
+                    break e;
+                }
+                continue;
             }
             // Guest code changed somewhere we translated: start over (no block of
             // this engine is executing while its dispatcher runs).

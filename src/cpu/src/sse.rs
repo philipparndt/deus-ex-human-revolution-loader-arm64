@@ -15,10 +15,10 @@
 //! MMX registers live in `CpuState::mm`; an MMX instruction sets x87 top=0
 //! and all tags valid like hardware (emms, handled in interp, empties them).
 
-use crate::interp::{ExecResult, Step, ea, read_reg, write_reg};
-use crate::mem;
+use crate::interp::{ExecResult, Step};
+use crate::machine::Machine;
 use crate::state::flags::*;
-use crate::state::{CpuState, EDI, Exit};
+use crate::state::Exit;
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 
 // --- MXCSR ----------------------------------------------------------------------------------
@@ -48,87 +48,88 @@ fn mi(r: Register) -> usize {
     r as usize - Register::MM0 as usize
 }
 #[inline]
-fn get_xmm(st: &CpuState, i: usize) -> u128 {
-    u128::from_le_bytes(st.xmm[i])
+fn get_xmm<M: Machine>(st: &mut M, i: usize) -> u128 {
+    u128::from_le_bytes(st.xmm()[i])
 }
 #[inline]
-fn set_xmm(st: &mut CpuState, i: usize, v: u128) {
-    st.xmm[i] = v.to_le_bytes();
-}
-#[inline]
-fn mmx_enter(st: &mut CpuState) {
-    st.x87.top = 0;
-    st.x87.empty = 0;
+fn set_xmm<M: Machine>(st: &mut M, i: usize, v: u128) {
+    st.xmm()[i] = v.to_le_bytes();
 }
 
-fn load(a: u32, n: usize) -> u128 {
+fn load<M: Machine>(st: &M, a: u64, n: usize) -> u128 {
     match n {
-        16 => u128::from_le_bytes(mem::r128(a)),
-        8 => mem::r64(a) as u128,
-        4 => mem::r32(a) as u128,
-        2 => mem::r16(a) as u128,
-        1 => mem::r8(a) as u128,
+        16 => u128::from_le_bytes(st.r128(a)),
+        8 => st.r64(a) as u128,
+        4 => st.r32(a) as u128,
+        2 => st.r16(a) as u128,
+        1 => st.r8(a) as u128,
         _ => {
             let mut v = 0u128;
             for i in 0..n.min(16) {
-                v |= (mem::r8(a.wrapping_add(i as u32)) as u128) << (8 * i);
+                v |= (st.r8(a.wrapping_add(i as u64)) as u128) << (8 * i);
             }
             v
         }
     }
 }
 
-fn store(a: u32, n: usize, v: u128) {
+fn store<M: Machine>(st: &mut M, a: u64, n: usize, v: u128) {
     match n {
-        16 => mem::w128(a, v.to_le_bytes()),
-        8 => mem::w64(a, v as u64),
-        4 => mem::w32(a, v as u32),
-        2 => mem::w16(a, v as u16),
-        1 => mem::w8(a, v as u8),
+        16 => st.w128(a, v.to_le_bytes()),
+        8 => st.w64(a, v as u64),
+        4 => st.w32(a, v as u32),
+        2 => st.w16(a, v as u16),
+        1 => st.w8(a, v as u8),
         _ => {
             for i in 0..n.min(16) {
-                mem::w8(a.wrapping_add(i as u32), (v >> (8 * i)) as u8);
+                st.w8(a.wrapping_add(i as u64), (v >> (8 * i)) as u8);
             }
         }
     }
 }
 
-fn reg_rd(st: &mut CpuState, r: Register) -> u128 {
+fn reg_rd<M: Machine>(st: &mut M, r: Register) -> u128 {
     if r.is_xmm() {
         get_xmm(st, xi(r))
     } else if r.is_mm() {
-        mmx_enter(st);
-        st.mm[mi(r)] as u128
+        st.mmx_enter();
+        st.mm()[mi(r)] as u128
     } else {
-        read_reg(st, r) as u128
+        st.gpr(r) as u128
     }
 }
 
-fn reg_wr(st: &mut CpuState, r: Register, v: u128) {
+fn reg_wr<M: Machine>(st: &mut M, r: Register, v: u128) {
     if r.is_xmm() {
         set_xmm(st, xi(r), v)
     } else if r.is_mm() {
-        mmx_enter(st);
-        st.mm[mi(r)] = v as u64;
+        st.mmx_enter();
+        st.mm()[mi(r)] = v as u64;
     } else {
-        write_reg(st, r, v as u32)
+        st.set_gpr(r, v as u64)
     }
 }
 
 /// Operand i, zero-extended (memory operands read memory_size bytes).
-fn rd(st: &mut CpuState, insn: &Instruction, i: u32) -> u128 {
+fn rd<M: Machine>(st: &mut M, insn: &Instruction, i: u32) -> u128 {
     match insn.op_kind(i) {
         OpKind::Register => reg_rd(st, insn.op_register(i)),
-        OpKind::Memory => load(ea(st, insn), insn.memory_size().size()),
+        OpKind::Memory => {
+            let a = st.ea(insn);
+            load(st, a, insn.memory_size().size())
+        }
         _ => insn.immediate(i) as u128,
     }
 }
 
-/// Write operand i (xmm: full register, mm: 64 bits, gpr: 32 bits, memory: memory_size bytes).
-fn wr(st: &mut CpuState, insn: &Instruction, i: u32, v: u128) {
+/// Write operand i (xmm: full register, mm: 64 bits, gpr: its width, memory: memory_size bytes).
+fn wr<M: Machine>(st: &mut M, insn: &Instruction, i: u32, v: u128) {
     match insn.op_kind(i) {
         OpKind::Register => reg_wr(st, insn.op_register(i), v),
-        OpKind::Memory => store(ea(st, insn), insn.memory_size().size(), v),
+        OpKind::Memory => {
+            let a = st.ea(insn);
+            store(st, a, insn.memory_size().size(), v)
+        }
         _ => {}
     }
 }
@@ -147,6 +148,15 @@ fn width(insn: &Instruction) -> u32 {
         }
     }
     16
+}
+
+/// Size in bytes of operand i (register or memory).
+fn op_bytes(insn: &Instruction, i: u32) -> usize {
+    match insn.op_kind(i) {
+        OpKind::Register => insn.op_register(i).size(),
+        OpKind::Memory => insn.memory_size().size(),
+        _ => 0,
+    }
 }
 
 fn is_xmm_op(insn: &Instruction, i: u32) -> bool {
@@ -706,6 +716,74 @@ impl Fp {
         self.round_pack(to, v < 0, 0, v.unsigned_abs() as u128)
     }
 
+    fn from_i64(&mut self, to: Fmt, v: i64) -> u64 {
+        if v == 0 {
+            return 0;
+        }
+        self.round_pack(to, v < 0, 0, v.unsigned_abs() as u128)
+    }
+
+    /// Float -> int64 (cvt(t)ss2si/sd2si with a 64-bit destination).
+    fn to_i64(&mut self, f: Fmt, x: u64, trunc: bool) -> u64 {
+        const INDEF: u64 = 1 << 63;
+        let neg = f.neg(x);
+        let de = self.fl & DE;
+        let c = self.unpack(f, x);
+        self.fl = (self.fl & !DE) | de;
+        match c {
+            Cls::Nan | Cls::Inf => {
+                self.fl |= IE;
+                INDEF
+            }
+            Cls::Zero => 0,
+            Cls::Fin(e, m) => {
+                if e > 72 {
+                    self.fl |= IE;
+                    return INDEF;
+                }
+                let rc = if trunc { RZ } else { self.rc };
+                let (r, inexact) = self.round_at(m as u128, e, 0, neg, rc);
+                if r > INDEF as u128 || (r == INDEF as u128 && !neg) {
+                    self.fl |= IE;
+                    return INDEF;
+                }
+                if inexact {
+                    self.fl |= PE;
+                }
+                if neg { (r as u64).wrapping_neg() } else { r as u64 }
+            }
+        }
+    }
+
+    /// roundps/pd/ss/sd: round to an integral value. imm bit 2 selects MXCSR.RC,
+    /// bits 0-1 the mode otherwise; bit 3 suppresses the precision exception.
+    /// Only SNaN (invalid) and precision are signalled.
+    fn round_int(&mut self, f: Fmt, x: u64, imm: u32) -> u64 {
+        let rc = if imm & 4 != 0 { self.rc } else { imm & 3 };
+        let neg = f.neg(x);
+        let de = self.fl & DE;
+        let c = self.unpack(f, x);
+        self.fl = (self.fl & !DE) | de;
+        match c {
+            Cls::Nan => {
+                if f.is_snan(x) {
+                    self.fl |= IE;
+                }
+                f.quiet(x)
+            }
+            Cls::Inf => x,
+            Cls::Zero => f.zero(neg),
+            Cls::Fin(e, _) if e >= 0 => x, // already integral
+            Cls::Fin(e, m) => {
+                let (r, inexact) = self.round_at(m as u128, e, 0, neg, rc);
+                if inexact && imm & 8 == 0 {
+                    self.fl |= PE;
+                }
+                if r == 0 { f.zero(neg) } else { self.round_pack(f, neg, 0, r) }
+            }
+        }
+    }
+
     fn to_i32(&mut self, f: Fmt, x: u64, trunc: bool) -> u32 {
         let neg = f.neg(x);
         let de = self.fl & DE; // float->int conversions do not report denormal operands
@@ -879,37 +957,37 @@ fn isqrt(n: u128) -> u128 {
 // --- float instruction helpers ---------------------------------------------------------------
 
 /// Binary float op: packed (all lanes) or scalar (lane 0, upper lanes of dst kept).
-fn fp_bin(st: &mut CpuState, insn: &Instruction, f: Fmt, scalar: bool, op: impl Fn(&mut Fp, u64, u64) -> u64) {
+fn fp_bin<M: Machine>(st: &mut M, insn: &Instruction, f: Fmt, scalar: bool, op: impl Fn(&mut Fp, u64, u64) -> u64) {
     let d = xi(insn.op0_register());
     let a = get_xmm(st, d);
     let b = rd(st, insn, 1);
-    let mut fp = Fp::new(st.mxcsr);
+    let mut fp = Fp::new(*st.mxcsr());
     let n = if scalar { 1 } else { 128 / f.w };
     let mut r = a;
     for i in 0..n {
         put(&mut r, f.w, i, op(&mut fp, lane(a, f.w, i), lane(b, f.w, i)));
     }
     set_xmm(st, d, r);
-    st.mxcsr |= fp.fl;
+    *st.mxcsr() |= fp.fl;
 }
 
-fn fp_un(st: &mut CpuState, insn: &Instruction, f: Fmt, scalar: bool, op: impl Fn(&mut Fp, u64) -> u64) {
+fn fp_un<M: Machine>(st: &mut M, insn: &Instruction, f: Fmt, scalar: bool, op: impl Fn(&mut Fp, u64) -> u64) {
     let d = xi(insn.op0_register());
     let a = get_xmm(st, d);
     let b = rd(st, insn, 1);
-    let mut fp = Fp::new(st.mxcsr);
+    let mut fp = Fp::new(*st.mxcsr());
     let n = if scalar { 1 } else { 128 / f.w };
     let mut r = a;
     for i in 0..n {
         put(&mut r, f.w, i, op(&mut fp, lane(b, f.w, i)));
     }
     set_xmm(st, d, r);
-    st.mxcsr |= fp.fl;
+    *st.mxcsr() |= fp.fl;
 }
 
 // --- integer helpers ----------------------------------------------------------------------------
 
-fn shift_count(st: &mut CpuState, insn: &Instruction) -> u64 {
+fn shift_count<M: Machine>(st: &mut M, insn: &Instruction) -> u64 {
     match insn.op1_kind() {
         OpKind::Immediate8 => insn.immediate8() as u64,
         _ => rd(st, insn, 1) as u64,
@@ -950,7 +1028,7 @@ fn horiz(a: u128, b: u128, w: u32, bits: u32, f: impl Fn(u64, u64) -> u64) -> u1
 }
 
 /// Generic "dst = f(dst, src)" for integer SIMD on mm or xmm.
-fn int2(st: &mut CpuState, insn: &Instruction, f: impl Fn(u128, u128, u32) -> u128) {
+fn int2<M: Machine>(st: &mut M, insn: &Instruction, f: impl Fn(u128, u128, u32) -> u128) {
     let w = width(insn);
     let a = rd(st, insn, 0);
     let b = rd(st, insn, 1);
@@ -961,12 +1039,12 @@ fn int2(st: &mut CpuState, insn: &Instruction, f: impl Fn(u128, u128, u32) -> u1
 // --- dispatcher -----------------------------------------------------------------------------------
 
 /// Execute an SSE/MMX instruction; None if `insn` is not handled here.
-pub fn exec(st: &mut CpuState, insn: &Instruction) -> Option<ExecResult> {
+pub fn exec<M: Machine>(st: &mut M, insn: &Instruction) -> Option<ExecResult> {
     use Mnemonic::*;
     let m = insn.mnemonic();
     match m {
         // ---- data movement ----
-        Movaps | Movups | Movapd | Movupd | Movdqa | Movdqu | Lddqu | Movntps | Movntpd | Movntdq | Movntq
+        Movaps | Movups | Movapd | Movupd | Movdqa | Movdqu | Lddqu | Movntdqa | Movntps | Movntpd | Movntdq | Movntq
         | Movnti => {
             let v = rd(st, insn, 1);
             wr(st, insn, 0, v);
@@ -1040,15 +1118,11 @@ pub fn exec(st: &mut CpuState, insn: &Instruction) -> Option<ExecResult> {
             let (rv, rm) = (regs.next()?, regs.next()?);
             let v = reg_rd(st, rv);
             let mk = reg_rd(st, rm);
-            let addr = if (0..insn.op_count()).any(|i| insn.op_kind(i) == OpKind::MemorySegDI) {
-                st.gpr[EDI] & 0xffff
-            } else {
-                st.gpr[EDI]
-            };
+            let addr = st.maskmov_addr(insn);
             let n = if rv.is_xmm() { 16 } else { 8 };
             for i in 0..n {
                 if lane(mk, 8, i) & 0x80 != 0 {
-                    mem::w8(addr.wrapping_add(i), lane(v, 8, i) as u8);
+                    st.w8(addr.wrapping_add(i as u64), lane(v, 8, i) as u8);
                 }
             }
         }
@@ -1068,15 +1142,16 @@ pub fn exec(st: &mut CpuState, insn: &Instruction) -> Option<ExecResult> {
             wr(st, insn, 0, b | (b << 64));
         }
         Stmxcsr => {
-            let v = st.mxcsr;
-            mem::w32(ea(st, insn), v);
+            let v = *st.mxcsr();
+            let a = st.ea(insn);
+            st.w32(a, v);
         }
         Ldmxcsr => {
-            let v = mem::r32(ea(st, insn));
+            let v = st.r32(st.ea(insn));
             if v & 0xffff_0000 != 0 {
                 return Some(Err(Exit::Fault));
             }
-            st.mxcsr = v;
+            *st.mxcsr() = v;
         }
 
         // ---- float arithmetic ----
@@ -1108,13 +1183,13 @@ pub fn exec(st: &mut CpuState, insn: &Instruction) -> Option<ExecResult> {
             let d = xi(insn.op0_register());
             let a = get_xmm(st, d);
             let b = rd(st, insn, 1);
-            let mut fp = Fp::new(st.mxcsr);
+            let mut fp = Fp::new(*st.mxcsr());
             let mut r = 0;
             for i in 0..128 / f.w {
                 put(&mut r, f.w, i, fp.add(f, lane(a, f.w, i), lane(b, f.w, i), i % 2 == 0));
             }
             set_xmm(st, d, r);
-            st.mxcsr |= fp.fl;
+            *st.mxcsr() |= fp.fl;
         }
         Haddps | Haddpd | Hsubps | Hsubpd => {
             let f = if matches!(m, Haddpd | Hsubpd) { F64 } else { F32 };
@@ -1122,7 +1197,7 @@ pub fn exec(st: &mut CpuState, insn: &Instruction) -> Option<ExecResult> {
             let d = xi(insn.op0_register());
             let a = get_xmm(st, d);
             let b = rd(st, insn, 1);
-            let mut fp = Fp::new(st.mxcsr);
+            let mut fp = Fp::new(*st.mxcsr());
             let n = 128 / f.w;
             let h = n / 2;
             let mut r = 0;
@@ -1133,7 +1208,7 @@ pub fn exec(st: &mut CpuState, insn: &Instruction) -> Option<ExecResult> {
                 put(&mut r, f.w, h + i, fp.add(f, lane(b, f.w, 2 * i), lane(b, f.w, 2 * i + 1), sub));
             }
             set_xmm(st, d, r);
-            st.mxcsr |= fp.fl;
+            *st.mxcsr() |= fp.fl;
         }
 
         // ---- compares ----
@@ -1152,15 +1227,15 @@ pub fn exec(st: &mut CpuState, insn: &Instruction) -> Option<ExecResult> {
             let f = if matches!(m, Comisd | Ucomisd) { F64 } else { F32 };
             let a = lane(rd(st, insn, 0), f.w, 0);
             let b = lane(rd(st, insn, 1), f.w, 0);
-            let mut fp = Fp::new(st.mxcsr);
+            let mut fp = Fp::new(*st.mxcsr());
             let fl = match fp.compare(f, a, b, matches!(m, Ucomiss | Ucomisd)) {
                 None => ZF | PF | CF,
                 Some(std::cmp::Ordering::Less) => CF,
                 Some(std::cmp::Ordering::Equal) => ZF,
                 Some(std::cmp::Ordering::Greater) => 0,
             };
-            st.eflags = (st.eflags & !ARITH) | fl;
-            st.mxcsr |= fp.fl;
+            *st.flags() = (*st.flags() & !ARITH) | fl;
+            *st.mxcsr() |= fp.fl;
         }
 
         // ---- logic ----
@@ -1245,7 +1320,7 @@ pub fn exec(st: &mut CpuState, insn: &Instruction) -> Option<ExecResult> {
         Punpckhwd => int2(st, insn, |a, b, w| unpack_lanes(a, b, w, 16, true)),
         Pextrw => {
             if insn.op0_kind() != OpKind::Register || insn.code() == iced_x86::Code::Pextrw_r32m16_xmm_imm8 {
-                return None; // 66 0F 3A 15 is SSE4.1
+                return sse41(st, insn); // 66 0F 3A 15 is SSE4.1
             }
             let src = insn.op_register(1);
             let v = reg_rd(st, src);
@@ -1266,26 +1341,28 @@ pub fn exec(st: &mut CpuState, insn: &Instruction) -> Option<ExecResult> {
         Cvtsi2ss | Cvtsi2sd => {
             let f = if m == Cvtsi2sd { F64 } else { F32 };
             let d = xi(insn.op0_register());
-            let v = rd(st, insn, 1) as u32 as i32;
-            let mut fp = Fp::new(st.mxcsr);
+            let src = rd(st, insn, 1);
+            let mut fp = Fp::new(*st.mxcsr());
             let mut a = get_xmm(st, d);
-            put(&mut a, f.w, 0, fp.from_i32(f, v));
+            let r = if op_bytes(insn, 1) == 8 { fp.from_i64(f, src as u64 as i64) } else { fp.from_i32(f, src as u32 as i32) };
+            put(&mut a, f.w, 0, r);
             set_xmm(st, d, a);
-            st.mxcsr |= fp.fl;
+            *st.mxcsr() |= fp.fl;
         }
         Cvtss2si | Cvttss2si | Cvtsd2si | Cvttsd2si => {
             let f = if matches!(m, Cvtsd2si | Cvttsd2si) { F64 } else { F32 };
             let x = lane(rd(st, insn, 1), f.w, 0);
-            let mut fp = Fp::new(st.mxcsr);
-            let r = fp.to_i32(f, x, matches!(m, Cvttss2si | Cvttsd2si));
-            st.mxcsr |= fp.fl;
+            let mut fp = Fp::new(*st.mxcsr());
+            let trunc = matches!(m, Cvttss2si | Cvttsd2si);
+            let r = if op_bytes(insn, 0) == 8 { fp.to_i64(f, x, trunc) } else { fp.to_i32(f, x, trunc) as u64 };
+            *st.mxcsr() |= fp.fl;
             wr(st, insn, 0, r as u128);
         }
         Cvtps2pd | Cvtpd2ps | Cvtss2sd | Cvtsd2ss => {
             let (from, to) = if matches!(m, Cvtps2pd | Cvtss2sd) { (F32, F64) } else { (F64, F32) };
             let d = xi(insn.op0_register());
             let b = rd(st, insn, 1);
-            let mut fp = Fp::new(st.mxcsr);
+            let mut fp = Fp::new(*st.mxcsr());
             let mut r = match m {
                 Cvtss2sd | Cvtsd2ss => get_xmm(st, d),
                 _ => 0,
@@ -1295,32 +1372,32 @@ pub fn exec(st: &mut CpuState, insn: &Instruction) -> Option<ExecResult> {
                 put(&mut r, to.w, i, fp.cvt_ff(from, to, lane(b, from.w, i)));
             }
             set_xmm(st, d, r);
-            st.mxcsr |= fp.fl;
+            *st.mxcsr() |= fp.fl;
         }
         Cvtdq2ps | Cvtdq2pd | Cvtpi2ps | Cvtpi2pd => {
             let to = if matches!(m, Cvtdq2pd | Cvtpi2pd) { F64 } else { F32 };
             let d = xi(insn.op0_register());
             let b = rd(st, insn, 1);
-            let mut fp = Fp::new(st.mxcsr);
+            let mut fp = Fp::new(*st.mxcsr());
             let mut r = if m == Cvtpi2ps { get_xmm(st, d) } else { 0 };
             let n = if m == Cvtdq2ps { 4 } else { 2 };
             for i in 0..n {
                 put(&mut r, to.w, i, fp.from_i32(to, lane(b, 32, i) as u32 as i32));
             }
             set_xmm(st, d, r);
-            st.mxcsr |= fp.fl;
+            *st.mxcsr() |= fp.fl;
         }
         Cvtps2dq | Cvttps2dq | Cvtpd2dq | Cvttpd2dq | Cvtps2pi | Cvttps2pi | Cvtpd2pi | Cvttpd2pi => {
             let from = if matches!(m, Cvtpd2dq | Cvttpd2dq | Cvtpd2pi | Cvttpd2pi) { F64 } else { F32 };
             let trunc = matches!(m, Cvttps2dq | Cvttpd2dq | Cvttps2pi | Cvttpd2pi);
             let n = if matches!(m, Cvtps2dq | Cvttps2dq) { 4 } else { 2 };
             let b = rd(st, insn, 1);
-            let mut fp = Fp::new(st.mxcsr);
+            let mut fp = Fp::new(*st.mxcsr());
             let mut r = 0;
             for i in 0..n {
                 put(&mut r, 32, i, fp.to_i32(from, lane(b, from.w, i), trunc) as u64);
             }
-            st.mxcsr |= fp.fl;
+            *st.mxcsr() |= fp.fl;
             wr(st, insn, 0, r);
         }
 
@@ -1439,6 +1516,200 @@ pub fn exec(st: &mut CpuState, insn: &Instruction) -> Option<ExecResult> {
         Phsubd => int2(st, insn, |a, b, w| horiz(a, b, w, 32, |x, y| x.wrapping_sub(y))),
         Phsubsw => int2(st, insn, |a, b, w| horiz(a, b, w, 16, |x, y| sat_s(sx(x, 16) - sx(y, 16), 16))),
 
+        _ => return sse41(st, insn),
+    }
+    Some(Ok(Step::Next))
+}
+
+// --- SSE4.1 / SSE4.2 (xmm only) --------------------------------------------------------------------
+
+fn sse41<M: Machine>(st: &mut M, insn: &Instruction) -> Option<ExecResult> {
+    use Mnemonic::*;
+    let m = insn.mnemonic();
+    match m {
+        Blendps | Blendpd | Pblendw => {
+            let bits = match m {
+                Blendps => 32,
+                Blendpd => 64,
+                _ => 16,
+            };
+            let k = imm8(insn);
+            int2(st, insn, |a, b, _| {
+                let mut r = a;
+                for i in 0..128 / bits {
+                    if k >> i & 1 != 0 {
+                        put(&mut r, bits, i, lane(b, bits, i));
+                    }
+                }
+                r
+            });
+        }
+        Blendvps | Blendvpd | Pblendvb => {
+            let bits = match m {
+                Blendvps => 32,
+                Blendvpd => 64,
+                _ => 8,
+            };
+            let k = get_xmm(st, 0);
+            int2(st, insn, |a, b, _| {
+                let mut r = a;
+                for i in 0..128 / bits {
+                    if lane(k, bits, i) >> (bits - 1) != 0 {
+                        put(&mut r, bits, i, lane(b, bits, i));
+                    }
+                }
+                r
+            });
+        }
+        Insertps => {
+            let k = imm8(insn);
+            let d = xi(insn.op0_register());
+            let v = if is_xmm_op(insn, 1) { lane(rd(st, insn, 1), 32, k >> 6) } else { rd(st, insn, 1) as u64 };
+            let mut a = get_xmm(st, d);
+            put(&mut a, 32, (k >> 4) & 3, v);
+            for i in 0..4 {
+                if k >> i & 1 != 0 {
+                    put(&mut a, 32, i, 0);
+                }
+            }
+            set_xmm(st, d, a);
+        }
+        Extractps | Pextrb | Pextrw | Pextrd | Pextrq => {
+            let bits = match m {
+                Pextrb => 8,
+                Pextrw => 16,
+                Pextrq => 64,
+                _ => 32,
+            };
+            let v = rd(st, insn, 1);
+            let x = lane(v, bits, imm8(insn) & (128 / bits - 1));
+            wr(st, insn, 0, x as u128);
+        }
+        Pinsrb | Pinsrd | Pinsrq => {
+            let bits = match m {
+                Pinsrb => 8,
+                Pinsrd => 32,
+                _ => 64,
+            };
+            let d = xi(insn.op0_register());
+            let mut a = get_xmm(st, d);
+            let x = rd(st, insn, 1) as u64;
+            put(&mut a, bits, imm8(insn) & (128 / bits - 1), x);
+            set_xmm(st, d, a);
+        }
+        Pmovsxbw | Pmovsxbd | Pmovsxbq | Pmovsxwd | Pmovsxwq | Pmovsxdq | Pmovzxbw | Pmovzxbd | Pmovzxbq
+        | Pmovzxwd | Pmovzxwq | Pmovzxdq => {
+            let s = format!("{:?}", m);
+            let signed = s.as_bytes()[4] == b's';
+            let w = |c: u8| match c {
+                b'b' => 8,
+                b'w' => 16,
+                b'd' => 32,
+                _ => 64,
+            };
+            let (from, to) = (w(s.as_bytes()[6]), w(s.as_bytes()[7]));
+            let b = rd(st, insn, 1);
+            let mut r = 0;
+            for i in 0..128 / to {
+                let x = lane(b, from, i);
+                put(&mut r, to, i, if signed { sx(x, from) as u64 } else { x });
+            }
+            wr(st, insn, 0, r);
+        }
+        Pmaxsb => int2(st, insn, |a, b, w| map2(a, b, w, 8, |x, y| sx(x, 8).max(sx(y, 8)) as u64)),
+        Pmaxsd => int2(st, insn, |a, b, w| map2(a, b, w, 32, |x, y| sx(x, 32).max(sx(y, 32)) as u64)),
+        Pmaxuw => int2(st, insn, |a, b, w| map2(a, b, w, 16, |x, y| x.max(y))),
+        Pmaxud => int2(st, insn, |a, b, w| map2(a, b, w, 32, |x, y| x.max(y))),
+        Pminsb => int2(st, insn, |a, b, w| map2(a, b, w, 8, |x, y| sx(x, 8).min(sx(y, 8)) as u64)),
+        Pminsd => int2(st, insn, |a, b, w| map2(a, b, w, 32, |x, y| sx(x, 32).min(sx(y, 32)) as u64)),
+        Pminuw => int2(st, insn, |a, b, w| map2(a, b, w, 16, |x, y| x.min(y))),
+        Pminud => int2(st, insn, |a, b, w| map2(a, b, w, 32, |x, y| x.min(y))),
+        Pmulld => int2(st, insn, |a, b, w| map2(a, b, w, 32, |x, y| x.wrapping_mul(y))),
+        Pmuldq => int2(st, insn, |a, b, w| {
+            map2(a, b, w, 64, |x, y| (sx(x & 0xffff_ffff, 32).wrapping_mul(sx(y & 0xffff_ffff, 32))) as u64)
+        }),
+        Pcmpeqq => int2(st, insn, |a, b, w| map2(a, b, w, 64, |x, y| if x == y { !0 } else { 0 })),
+        Pcmpgtq => int2(st, insn, |a, b, w| map2(a, b, w, 64, |x, y| if (x as i64) > (y as i64) { !0 } else { 0 })),
+        Packusdw => int2(st, insn, |a, b, w| pack(a, b, w, 32, |v| sat_u(v, 16))),
+        Ptest => {
+            let a = rd(st, insn, 0);
+            let b = rd(st, insn, 1);
+            let f = (if a & b == 0 { ZF } else { 0 }) | (if !a & b == 0 { CF } else { 0 });
+            *st.flags() = (*st.flags() & !ARITH) | f;
+        }
+        Phminposuw => {
+            let b = rd(st, insn, 1);
+            let (mut best, mut idx) = (lane(b, 16, 0), 0);
+            for i in 1..8 {
+                let x = lane(b, 16, i);
+                if x < best {
+                    best = x;
+                    idx = i;
+                }
+            }
+            wr(st, insn, 0, best as u128 | ((idx as u128) << 16));
+        }
+        Mpsadbw => {
+            let k = imm8(insn);
+            let (ao, bo) = (((k >> 2) & 1) * 4, (k & 3) * 4);
+            int2(st, insn, |a, b, _| {
+                let mut r = 0;
+                for i in 0..8 {
+                    let mut sum = 0u64;
+                    for j in 0..4 {
+                        let x = lane(a, 8, ao + i + j) as i64;
+                        let y = lane(b, 8, bo + j) as i64;
+                        sum += (x - y).unsigned_abs();
+                    }
+                    put(&mut r, 16, i, sum);
+                }
+                r
+            });
+        }
+        Roundps | Roundpd | Roundss | Roundsd => {
+            let f = if matches!(m, Roundpd | Roundsd) { F64 } else { F32 };
+            let scalar = matches!(m, Roundss | Roundsd);
+            let k = imm8(insn);
+            let d = xi(insn.op0_register());
+            let b = rd(st, insn, 1);
+            let mut fp = Fp::new(*st.mxcsr());
+            let mut r = if scalar { get_xmm(st, d) } else { 0 };
+            for i in 0..(if scalar { 1 } else { 128 / f.w }) {
+                put(&mut r, f.w, i, fp.round_int(f, lane(b, f.w, i), k));
+            }
+            set_xmm(st, d, r);
+            *st.mxcsr() |= fp.fl;
+        }
+        Dpps | Dppd => {
+            let f = if m == Dppd { F64 } else { F32 };
+            let k = imm8(insn);
+            let d = xi(insn.op0_register());
+            let a = get_xmm(st, d);
+            let b = rd(st, insn, 1);
+            let mut fp = Fp::new(*st.mxcsr());
+            let n = 128 / f.w;
+            let mut p = [0u64; 4];
+            for i in 0..n {
+                if k >> (4 + i) & 1 != 0 {
+                    p[i as usize] = fp.mul(f, lane(a, f.w, i), lane(b, f.w, i));
+                }
+            }
+            let sum = if n == 4 {
+                let t1 = fp.add(f, p[0], p[1], false);
+                let t2 = fp.add(f, p[2], p[3], false);
+                fp.add(f, t1, t2, false)
+            } else {
+                fp.add(f, p[0], p[1], false)
+            };
+            let mut r = 0;
+            for i in 0..n {
+                if k >> i & 1 != 0 {
+                    put(&mut r, f.w, i, sum);
+                }
+            }
+            set_xmm(st, d, r);
+            *st.mxcsr() |= fp.fl;
+        }
         _ => return None,
     }
     Some(Ok(Step::Next))

@@ -315,6 +315,113 @@ fn flags_dead_at_call_and_ret() {
     check("call/ret loop", &code, &st, &[], flags::ARITH);
 }
 
+/// Hand-written code may return a result in CF (aPLib's getbit, PECompact's
+/// depacker): with RET_FLAGS_LIVE the flags reach the caller's branch.
+#[test]
+fn carry_returned_through_ret() {
+    let code = asm(|a| {
+        let mut getbit = a.create_label();
+        let mut lp = a.create_label();
+        let mut one = a.create_label();
+        let mut next = a.create_label();
+        let mut done = a.create_label();
+        a.mov(ecx, 8)?;
+        a.xor(ebx, ebx)?;
+        a.set_label(&mut lp)?;
+        a.call(getbit)?;
+        a.jae(one)?;
+        a.add(ebx, 1)?;
+        a.set_label(&mut one)?;
+        a.shl(ebx, 1)?;
+        a.dec(ecx)?;
+        a.jne(next)?;
+        a.jmp(done)?;
+        a.set_label(&mut next)?;
+        a.jmp(lp)?;
+        a.set_label(&mut getbit)?;
+        a.add(dl, dl)?;
+        a.ret()?;
+        a.set_label(&mut done)?;
+        a.nop()
+    });
+    let mut st = state();
+    st.gpr[EDX] = 0xa5;
+    // the setting is global: hold the lock other tests translate under
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    dxcpu::jit::RET_FLAGS_LIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+    let a = run(false, &code, &st, &[]);
+    let b = run(true, &code, &st, &[]);
+    dxcpu::jit::RET_FLAGS_LIVE.store(false, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(a.st.gpr, b.st.gpr, "carry through ret: gpr");
+    assert_eq!(b.st.gpr[EBX], 0x14a);
+}
+
+/// 8-bit logic with high-byte registers: ZF/SF come from the low byte only
+/// (Unreal's Render.dll computes clip outcodes with `or al, bl` while ah != 0).
+#[test]
+fn byte_logic_flags() {
+    for (va, vb) in [(0x0100u32, 0u32), (0x0180, 0x0100), (0xff00, 0x00ff), (0x0001, 0x0100), (0x8000_0000, 0)] {
+        let code = asm(|a| {
+            let mut nz = a.create_label();
+            let mut done = a.create_label();
+            a.mov(ecx, 0)?;
+            a.mov(ah, bh)?;
+            a.or(bl, ah)?;
+            a.or(al, bl)?;
+            a.mov(dword_ptr(DATA), eax)?;
+            a.jne(nz)?;
+            a.mov(ecx, 1)?;
+            a.jmp(done)?;
+            a.set_label(&mut nz)?;
+            a.mov(ecx, 2)?;
+            a.set_label(&mut done)?;
+            a.nop()
+        });
+        let mut st = state();
+        st.gpr[EAX] = va;
+        st.gpr[EBX] = vb;
+        check("byte or flags", &code, &st, &[0; 16], flags::ARITH);
+    }
+}
+
+/// Flags set before an x87 store must survive it (Render.dll: `or al, bl;
+/// mov [ecx+0xc], al; fstp dword [ecx+0x1c]; jne`).
+#[test]
+fn flags_across_x87_store() {
+    for (va, vb) in [(0u32, 0u32), (1, 0), (0x0100, 0)] {
+        for kind in 0..4 {
+            let code = asm(|a| {
+                let mut nz = a.create_label();
+                let mut done = a.create_label();
+                a.mov(ecx, 0)?;
+                a.fld(dword_ptr(DATA + 8))?;
+                a.fld(dword_ptr(DATA + 8))?;
+                a.or(al, bl)?;
+                a.mov(byte_ptr(DATA + 4), al)?;
+                match kind {
+                    0 => a.fstp(dword_ptr(DATA))?,
+                    1 => a.fst(dword_ptr(DATA))?,
+                    2 => a.fstp(qword_ptr(DATA))?,
+                    _ => a.fistp(dword_ptr(DATA))?,
+                }
+                a.jne(nz)?;
+                a.mov(ecx, 1)?;
+                a.jmp(done)?;
+                a.set_label(&mut nz)?;
+                a.mov(ecx, 2)?;
+                a.set_label(&mut done)?;
+                a.nop()
+            });
+            let mut st = state();
+            st.gpr[EAX] = va;
+            st.gpr[EBX] = vb;
+            let mut data = [0u8; 16];
+            data[8..12].copy_from_slice(&1.5f32.to_le_bytes());
+            check("flags across x87 store", &code, &st, &data, flags::ARITH);
+        }
+    }
+}
+
 /// Effective addresses of every shape (base, index * scale, small / large /
 /// negative displacement, absolute), also with the destination of lea / mov
 /// being the base or index register; push/pop of registers, memory and ESP.

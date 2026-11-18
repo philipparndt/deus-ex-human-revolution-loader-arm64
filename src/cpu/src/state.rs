@@ -72,6 +72,10 @@ pub struct CpuState {
     /// here they are kept separately (code does not mix x87 and MMX without emms).
     /// Executing an MMX instruction sets x87 top=0 and all tags valid, like hardware.
     pub mm: [u64; 8],
+    /// Segment bases for fs/gs-prefixed memory operands (Windows: fs = TEB).
+    /// Instructions with these prefixes always run in the interpreter.
+    pub fs_base: u32,
+    pub gs_base: u32,
 }
 
 impl CpuState {
@@ -89,6 +93,8 @@ impl CpuState {
             pad: 0,
             icount: 0,
             mm: [0; 8],
+            fs_base: 0,
+            gs_base: 0,
         }
     }
 }
