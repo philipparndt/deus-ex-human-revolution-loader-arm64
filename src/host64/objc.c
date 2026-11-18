@@ -531,6 +531,21 @@ static void dispatch(struct x64_state *st, Class cls, SEL sel) {
     extern bool input_event(id);
     if (sel == next_event)
         traced = 1; // keep it off the direct path (input playback, wait limit below)
+    // DX64_WAKETRACE=1: application-defined events posted by game threads (the main
+    // thread's wakeup) and what the main thread's nextEventMatchingMask returns
+    static int waketrace = -1;
+    if (waketrace < 0)
+        waketrace = getenv("DX64_WAKETRACE") != NULL;
+    static SEL post_ev;
+    if (!post_ev)
+        post_ev = sel_registerName("postEvent:atStart:");
+    if (waketrace && sel == post_ev && st->gpr[RDX]) {
+        long ty = ((long (*)(id, SEL))objc_msgSend)((id)st->gpr[RDX], sel_registerName("type"));
+        if (ty == 15)
+            dlog("[wake] post %.3f main %d\n", clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e6, pthread_main_np());
+    }
+    if (waketrace && sel == post_ev)
+        traced = 1; // off the direct path, to see every post
     static SEL commit;
     if (!commit)
         commit = sel_registerName("commit");
@@ -545,10 +560,15 @@ static void dispatch(struct x64_state *st, Class cls, SEL sel) {
     }
     struct plan *p = get_plan(cls, sel);
     double ne_t0 = 0, ne_until = 0;
-    // The game's main thread sleeps in nextEventMatchingMask (up to a second) while the
-    // game thread hands it work and waits for the result; that wakeup gets lost at times
-    // and every one of those cost a long frame (MD: 40 frames >100 ms per minute; 0 with
-    // the limit). DX64_NE_MAXWAIT=<ms> (default 2, 0 = off) bounds the sleep.
+    // Late wakeups of the main thread: MD runs its game loop in a nested nextEventMatchingMask
+    // (inside a delayed-perform timer of -[NSApplication run]). Game threads hand the main
+    // thread tasks, wake it with -[NSApp postEvent:atStart:] (ApplicationDefined event) and
+    // wait for the result. On macOS 27 such an event posted from another thread often only
+    // ends the wait at the next display refresh (16.6 ms later; DX64_WAKETRACE shows it).
+    // A standalone Cocoa test shows the same late deliveries, less often; extra
+    // CFRunLoopWakeUp, run loop sources or posting through the main queue do not help.
+    // MD: 40 frames >100 ms per minute, 0 with the limit. DX64_NE_MAXWAIT=<ms> (default 2,
+    // 0 = off) bounds the sleep so a missed wakeup costs at most that.
     if (sel == next_event) {
         static double maxw = -1;
         if (maxw < 0)
@@ -558,7 +578,7 @@ static void dispatch(struct x64_state *st, Class cls, SEL sel) {
             st->gpr[RCX] = (uint64_t)((id(*)(Class, SEL, double))objc_msgSend)(
                 objc_getClass("NSDate"), sel_registerName("dateWithTimeIntervalSinceNow:"), maxw);
     }
-    if (traced && sel == next_event && trace_sel) {
+    if (traced && sel == next_event && (trace_sel || waketrace)) {
         ne_t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e6;
         id d = (id)st->gpr[RCX];
         ne_until = d ? ((double (*)(id, SEL))objc_msgSend)(d, sel_registerName("timeIntervalSinceNow")) * 1e3 : -1;
@@ -575,9 +595,11 @@ static void dispatch(struct x64_state *st, Class cls, SEL sel) {
         if (plain && !g_trace && !traced && !getenv("DX64_NODIRECT"))
             dxcpu64_objc_fast((uint64_t)cls, (uint64_t)sel);
     }
+    if (traced && trace_sel && sel != next_event && !strcmp(trace_sel, sel_getName(sel)))
+        dlog("[sel] -[%s %s] -> %#llx\n", class_getName(cls), sel_getName(sel), (unsigned long long)st->gpr[RAX]);
     if (ne_t0 > 0)
-        dlog("[nextEvent] waited %.2f ms (until %.1f ms) -> %s\n", clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e6 - ne_t0,
-             ne_until, st->gpr[RAX] ? "event" : "nil");
+        dlog("[nextEvent] %.3f waited %.2f ms (until %.1f ms) -> %ld\n", ne_t0, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e6 - ne_t0,
+             ne_until, st->gpr[RAX] ? ((long (*)(id, SEL))objc_msgSend)((id)st->gpr[RAX], sel_registerName("type")) : -1L);
     if (sel == next_event && input_active() && input_event((id)st->gpr[RAX]))
         st->gpr[RAX] = 0; // the F7 hotkey is not passed on
 }
