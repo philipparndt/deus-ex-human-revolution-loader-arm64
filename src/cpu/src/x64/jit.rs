@@ -294,6 +294,25 @@ pub extern "C" fn dx64_jit_dump(path: *const std::os::raw::c_char) -> i32 {
     pairs.len() as i32
 }
 
+/// Guest rip of the translated block that contains host address `pc` (0 if none);
+/// for the hang dump. Linear over the block map, only used on request.
+#[unsafe(no_mangle)]
+pub extern "C" fn dx64_jit_lookup(pc: u64) -> u64 {
+    let g = match SHARED.try_lock() {
+        Ok(g) => g,
+        Err(_) => return 0, // a suspended thread may hold it
+    };
+    let Some(s) = g.as_ref() else { return 0 };
+    let mut best = (0u64, 0u64);
+    for (&rip, &hdr) in s.map.iter() {
+        let h = unsafe { *(hdr as *const u64).add(1) };
+        if h <= pc && h > best.0 {
+            best = (h, rip);
+        }
+    }
+    if pc - best.0 < 65536 { best.1 } else { 0 }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn dx64_jit_stats(out: *mut u64) {
     unsafe {

@@ -1478,6 +1478,8 @@ void bridge_init(void) {
     {
         extern void waittrace_init(void);
         waittrace_init();
+        extern void hangdump_init(void);
+        hangdump_init();
     }
     if (getenv("DX64_CBSTATS")) {
         g_cbstats = true;

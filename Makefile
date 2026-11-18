@@ -196,8 +196,9 @@ md: $(X64_DIR)/dxhost64 build/guest64/lib/libc++.1.dylib
 build/guest64/lib/libc++.1.dylib:
 	tools/build_guest_libcxx64.sh
 
-$(X64_DIR)/dxhost64: $(X64_OBJS) $(DXCPU_LIB)
-	$(CC) $(X64_LDFLAGS) $^ -o $@
+$(X64_DIR)/dxhost64: $(X64_OBJS) $(DXCPU_LIB) tools/debug.entitlements
+	$(CC) $(X64_LDFLAGS) $(X64_OBJS) $(DXCPU_LIB) -o $@
+	codesign --force -s - --entitlements tools/debug.entitlements $@ # lldb can attach to a hung game
 
 $(X64_DIR)/host64/%.c.o: src/host64/%.c src/host64/x64.h
 	@mkdir -p $(dir $@)
