@@ -460,6 +460,7 @@ THUNK(objc_enumerationMutation) { fatal("objc: collection mutated during fast en
 struct enum_state {
     NSFastEnumerationState hs;
     gaddr_t mutations;
+    NSUInteger have, pos; // items of the host's last answer, and how many of them the guest got
 };
 
 static void fast_enumerate(struct guest_regs *r, id recv, gaddr_t args_at) {
@@ -474,9 +475,18 @@ static void fast_enumerate(struct guest_regs *r, id recv, gaddr_t args_at) {
     } else {
         memcpy(&es, g2h(gstate + 12), sizeof es);
     }
+    // A collection may answer with its own storage and more items than the buffer holds
+    // (NSArray gives all of them at once): the guest gets them in pieces of its buffer's
+    // size, or the rest would be written over the guest's stack behind the buffer.
     __unsafe_unretained id hbuf[16];
-    NSUInteger n = [recv countByEnumeratingWithState:&es->hs objects:hbuf count:count < 16 ? count : 16];
-    for (NSUInteger i = 0; i < n; i++) gwrite32(gbuf + 4 * (uint32_t)i, o2g(es->hs.itemsPtr[i]));
+    if (es->pos >= es->have) {
+        es->have = [recv countByEnumeratingWithState:&es->hs objects:hbuf count:count < 16 ? count : 16];
+        es->pos = 0;
+    }
+    NSUInteger n = es->have - es->pos;
+    if (n > count) n = count;
+    for (NSUInteger i = 0; i < n; i++) gwrite32(gbuf + 4 * (uint32_t)i, o2g(es->hs.itemsPtr[es->pos + i]));
+    es->pos += n;
     gwrite32(gstate + 4, gbuf);
     gwrite32(es->mutations, es->hs.mutationsPtr ? (uint32_t)*es->hs.mutationsPtr : 0);
     gwrite32(gstate + 8, es->mutations);

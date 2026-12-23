@@ -289,15 +289,18 @@ struct pipe_key {
     struct vtx_layout vl;
 };
 
-#define PIPE_SLOTS 16384
 // Pipelines are built asynchronously by Metal; until one is ready its draws are
 // skipped (DXH_METAL_WAIT=1: built synchronously). Slots are written by the
-// completion handlers, under pipe_lock.
+// completion handlers, under pipe_lock. The table is an open addressing hash of
+// pointers (the handlers keep their slot) and doubles when it is half full: a
+// long session builds tens of thousands of pipelines, because the game creates
+// its programs again and again and every program gets a new serial.
 static struct pipe_slot {
     struct pipe_key key;
     __strong id<MTLRenderPipelineState> ps;
     bool used, pending, failed;
-} *pipes;
+} **pipes;
+static uint32_t pipe_slots, pipe_count;
 static pthread_mutex_t pipe_lock = PTHREAD_MUTEX_INITIALIZER;
 
 // --- recorded pipelines ("pipelines" in the shader cache directory) ------------------------------
@@ -489,13 +492,28 @@ static id<MTLFunction> shader_fn(struct mgl_shader *p, int slot) {
 
 static id<MTLRenderPipelineState> pipeline(struct mgl_ctx *c, struct mgl_shader *vp, struct mgl_shader *fp,
                                            const struct pipe_key *k) {
-    if (!pipes) pipes = (struct pipe_slot *)calloc(PIPE_SLOTS, sizeof *pipes);
+    if (pipe_count * 2 >= pipe_slots) {
+        uint32_t n = pipe_slots ? pipe_slots * 2 : 16384;
+        struct pipe_slot **t = (struct pipe_slot **)calloc(n, sizeof *t);
+        pthread_mutex_lock(&pipe_lock);
+        for (uint32_t i = 0; i < pipe_slots; i++) {
+            if (!pipes[i]) continue;
+            uint64_t oh = key_hash(&pipes[i]->key, sizeof pipes[i]->key);
+            while (t[oh & (n - 1)]) oh++;
+            t[oh & (n - 1)] = pipes[i];
+        }
+        free(pipes);
+        pipes = t, pipe_slots = n;
+        pthread_mutex_unlock(&pipe_lock);
+        if (n > 16384) LOGI("mgl: %u pipelines, table grown to %u slots", pipe_count, n);
+    }
     uint64_t h = key_hash(k, sizeof *k);
-    for (uint32_t i = 0; i < PIPE_SLOTS; i++) {
-        struct pipe_slot *s = &pipes[(h + i) & (PIPE_SLOTS - 1)];
-        if (!s->used) {
+    for (uint32_t i = 0; i < pipe_slots; i++) {
+        struct pipe_slot **sp = &pipes[(h + i) & (pipe_slots - 1)], *s = *sp;
+        if (!s) {
             id<MTLFunction> vf = shader_fn(vp, 0), ff = shader_fn(fp, k->alpha_func);
             if (!vf || !ff) return nil;
+            s = (struct pipe_slot *)calloc(1, sizeof *s);
             MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
             pd.vertexFunction = vf;
             pd.fragmentFunction = ff;
@@ -541,12 +559,14 @@ static id<MTLRenderPipelineState> pipeline(struct mgl_ctx *c, struct mgl_shader 
                 s->ps = ps;
                 s->failed = !ps;
                 s->used = true;
+                *sp = s, pipe_count++;
                 pthread_mutex_unlock(&pipe_lock);
                 return ps;
             }
             pthread_mutex_lock(&pipe_lock);
             s->key = *k;
             s->used = s->pending = true;
+            *sp = s, pipe_count++;
             pthread_mutex_unlock(&pipe_lock);
             [mgl_dev newRenderPipelineStateWithDescriptor:pd
                                         completionHandler:^(id<MTLRenderPipelineState> ps, NSError *e) {
@@ -566,8 +586,7 @@ static id<MTLRenderPipelineState> pipeline(struct mgl_ctx *c, struct mgl_shader 
             return ps;
         }
     }
-    LOGE("mgl: pipeline cache full");
-    return nil;
+    return nil; // not reached: the table is never more than half full
 }
 
 // --- depth/stencil state -------------------------------------------------------------------------
@@ -1249,8 +1268,8 @@ void mgl_diag_log(void) {
     }
     int building = 0;
     pthread_mutex_lock(&pipe_lock);
-    for (uint32_t i = 0; pipes && i < PIPE_SLOTS; i++)
-        if (pipes[i].used && pipes[i].pending) building++;
+    for (uint32_t i = 0; i < pipe_slots; i++)
+        if (pipes[i] && pipes[i]->pending) building++;
     pthread_mutex_unlock(&pipe_lock);
     LOGE("stall: mgl serial %llu, completed %llu, command buffers in flight %d (of 3), pipelines being built %d, "
          "recorded pipelines left %d",

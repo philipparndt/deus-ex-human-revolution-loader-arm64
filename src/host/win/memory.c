@@ -97,6 +97,15 @@ WAPI(kernel32, VirtualFree, 3) {
 WAPI(kernel32, VirtualProtect, 4) {
     if (ARG(3)) gwrite32(ARG(3), 0x40); // PAGE_EXECUTE_READWRITE
     cpu_code_changed(ARG(0), ARG(1));
+    // Packed images (PECompact: code sections are writable) rewrite their code
+    // without changing its protection; the unpacker's VirtualProtect calls for
+    // the headers are the sign that the code is new. The original entry point
+    // can be the packed one, so its old translation must go.
+    struct pe_image *img = pe_find_by_addr(ARG(0));
+    if (img)
+        for (int i = 0; i < img->nsects; i++)
+            if ((img->sects[i].characteristics & 0xa0000000u) == 0xa0000000u) // writable code
+                cpu_code_changed(img->sects[i].addr, img->sects[i].vsize);
     RET(1);
 }
 

@@ -50,7 +50,8 @@ struct GameDef: Identifiable {
                 loader: .experimental("PE-Loader mit dxhost (i386-JIT), experimentell"),
                 localDir: "dx1", steamInstallDir: "Deus Ex", marker: "System/DeusEx.exe"),
         GameDef(key: "iw", title: "Deus Ex: Invisible War", year: 2003, appID: 6920,
-                platform: .windows, engine: "Unreal Engine 2", loader: .unsupported,
+                platform: .windows, engine: "Unreal Engine 2",
+                loader: .experimental("PE-Loader mit dxhost (i386-JIT, Direct3D 8 auf Metal); bis ins erste Level getestet"),
                 localDir: "iw", steamInstallDir: "Deus Ex Invisible War", marker: "System/DX2Main.exe"),
         GameDef(key: "hr", title: "Deus Ex: Human Revolution – Director's Cut", year: 2013, appID: 238010,
                 platform: .mac, engine: "Feral-Port, i386",
@@ -75,6 +76,12 @@ struct GameDef: Identifiable {
         case "hr": return p.comm == "dxhost" && p.args.dropFirst().contains { $0.contains("Human Revolution") }
         case "dx1": return p.comm == "dxhost" && p.args.dropFirst().contains { $0.lowercased().hasSuffix("deusex.exe") }
         case "fall": return p.comm == "dxhost" && p.args.dropFirst().contains { $0.lowercased().hasSuffix("deusex_steam.exe") }
+        case "iw":
+            // dx2.exe starts DX2Main.exe (and again at every map change) in the same process.
+            return p.comm == "dxhost" && p.args.dropFirst().contains {
+                let a = $0.lowercased()
+                return a.hasSuffix("dx2.exe") || a.hasSuffix("dx2main.exe")
+            }
         default: return false
         }
     }
@@ -221,6 +228,14 @@ enum Detector {
         case "dx1":
             let bin = "\(repo)/build/arm64-dxcpu/dxhost"
             let argv = [bin, "DeusEx.exe"]
+            let cwd = "\(loc.root)/System"
+            if build { return (withBuild("native-dxcpu", argv, cwd: cwd), nil) }
+            if let m = missing(bin, "native-dxcpu") { return (nil, m) }
+            return (LaunchPlan(argv: argv, cwd: cwd, extraEnv: [:]), nil)
+        case "iw":
+            // dx2.exe is the starter; DX2Main.exe refuses to run without its arguments.
+            let bin = "\(repo)/build/arm64-dxcpu/dxhost"
+            let argv = [bin, "dx2.exe"]
             let cwd = "\(loc.root)/System"
             if build { return (withBuild("native-dxcpu", argv, cwd: cwd), nil) }
             if let m = missing(bin, "native-dxcpu") { return (nil, m) }

@@ -1,6 +1,9 @@
 // Time, environment, registry (advapi32) and other small kernel32 functions.
+#include <spawn.h>
 #include "win.h"
 
+#include <limits.h>
+#include <mach-o/dyld.h>
 #include <mach/mach_time.h>
 #include <pthread.h>
 #include <stdlib.h>
@@ -347,6 +350,79 @@ static uint32_t shell_execute(char *file) {
     }
     free(file);
     return 42; // > 32: success
+}
+// ShellExecuteExA(SHELLEXECUTEINFOA*): a program of the game (a starter running
+// the main executable) replaces this process.
+WAPI(shell32, ShellExecuteExA, 1) {
+    gaddr_t i = ARG(0);
+    char *file = win_astr(gread32(i + 16)), *params = win_astr(gread32(i + 20)), *dir = win_astr(gread32(i + 24));
+    LOGI("win: ShellExecuteEx(%s, %s, dir %s)", file ? file : "", params ? params : "", dir ? dir : "");
+    size_t fl = file ? strlen(file) : 0;
+    // Invisible War changes maps by restarting itself through "Ion Launcher.exe <exe> <display>
+    // "<title>" <arguments>". The launcher synchronizes with the running game through named
+    // mutexes and a process handle; here the new program replaces the process, so the game
+    // is started directly with the arguments.
+    if (fl >= 16 && !strcasecmp(file + fl - 16, "Ion Launcher.exe") && params) {
+        char exe[256] = "";
+        const char *p = params;
+        while (*p == ' ') p++;
+        size_t n = strcspn(p, " ");
+        snprintf(exe, sizeof exe, "%.*s", (int)n, p);
+        p += n;
+        while (*p == ' ') p++;
+        if (*p != '"') { // display name (empty here)
+            p += strcspn(p, " ");
+            while (*p == ' ') p++;
+        }
+        if (*p == '"') { // title
+            p++;
+            p += strcspn(p, "\"");
+            if (*p) p++;
+            while (*p == ' ') p++;
+        }
+        char *np = strdup(p);
+        memcpy(file + fl - 16, "", 1);
+        char *nf = malloc(fl + sizeof exe);
+        sprintf(nf, "%s%s", file, exe);
+        LOGI("win: Ion Launcher: starting %s %s", nf, np);
+        free(file), free(params);
+        file = nf, params = np;
+        fl = strlen(file);
+    }
+    if (fl > 4 && !strcasecmp(file + fl - 4, ".exe")) {
+        char win[1024];
+        bool absolute = file[0] == '\\' || (file[0] && file[1] == ':');
+        if (dir && *dir && !absolute) snprintf(win, sizeof win, "%s\\%s", dir, file);
+        else snprintf(win, sizeof win, "%s", file);
+        char *host = win_host_path(win);
+        char self[PATH_MAX];
+        uint32_t size = sizeof self;
+        if (host && access(host, R_OK) == 0 && _NSGetExecutablePath(self, &size) == 0) {
+            LOGI("win: starting %s", host);
+            setenv("DXH_WIN_CMDLINE_TAIL", params ? params : "", 1);
+            char gen[16];
+            snprintf(gen, sizeof gen, "%d", (getenv("DXH_WIN_GEN") ? atoi(getenv("DXH_WIN_GEN")) : 0) + 1);
+            setenv("DXH_WIN_GEN", gen, 1);
+            fflush(NULL);
+            // A new process, not exec: after exec the process stays known to the window server
+            // as the old application and cannot become active again (the game then waits for
+            // its activation forever, with a black window).
+            extern char **environ;
+            char *argv[] = {self, host, NULL};
+            pid_t child;
+            if (posix_spawn(&child, self, NULL, NULL, argv, environ) == 0) {
+                LOGI("win: the game continues as process %d", (int)child);
+                fflush(NULL);
+                _exit(0);
+            }
+        }
+        LOGE("win: ShellExecuteEx: cannot start %s", host ? host : win);
+        free(host);
+    } else if (file)
+        shell_execute(strdup(file));
+    free(file), free(params), free(dir);
+    gwrite32(i + 32, 42); // hInstApp > 32: success
+    RET(1);
 }
 WAPI(shell32, ShellExecuteA, 6) { RET(shell_execute(win_astr(ARG(2)))); }
 WAPI(shell32, ShellExecuteW, 6) { RET(shell_execute(win_wstr(ARG(2)))); }

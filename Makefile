@@ -17,7 +17,7 @@ HOST_SRCS := $(filter-out $(EXCLUDE),$(wildcard src/host/*.c) $(wildcard src/hos
 	$(wildcard src/host/mtl/*.c) $(wildcard src/host/mgl/*.c) $(wildcard src/host/mgl/*.m))
 HOST_HDRS = $(wildcard src/host/*.h) $(wildcard src/host/api/*.h) $(wildcard src/host/win/*.h) $(wildcard src/host/mtl/*.h) $(wildcard src/host/mgl/*.h)
 # The Metal renderer is written with ARC.
-OBJC_ARC = $(if $(findstring /mgl/,$@),-fobjc-arc,-fno-objc-arc)
+OBJC_ARC = $(if $(findstring /mgl/,$@)$(findstring d3d8_mtl,$@),-fobjc-arc,-fno-objc-arc)
 
 ROSETTA_DIR ?= build/x86_64
 ROSETTA_SRCS := $(filter-out src/host/cpu_unicorn.c src/host/cpu_dxcpu.c,$(HOST_SRCS))

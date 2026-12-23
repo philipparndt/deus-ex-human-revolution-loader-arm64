@@ -80,11 +80,39 @@ static struct wthread *thread_new(void) {
 }
 
 // Make t the current thread's Windows identity (TEB, stack bounds).
+// Static TLS (__declspec(thread)): each image with a TLS directory gets an
+// index; every thread has an array of blocks (TEB+0x2c), each a copy of the
+// image's template. Only images present at start-up, as on Windows XP.
+static struct pe_image *tls_imgs[16];
+static int ntls;
+
+static void tls_register(struct pe_image *img) {
+    if (!img->tls_rva || ntls >= 16) return;
+    gaddr_t index_addr = gread32(img->base + img->tls_rva + 8);
+    if (index_addr) gwrite32(index_addr, (uint32_t)ntls);
+    tls_imgs[ntls++] = img;
+}
+
+static void tls_setup_thread(struct wthread *t) {
+    if (!ntls || gread32(t->teb + 0x2c)) return;
+    gaddr_t arr = gheap_calloc(16, 4);
+    for (int i = 0; i < ntls; i++) {
+        gaddr_t d = tls_imgs[i]->base + tls_imgs[i]->tls_rva;
+        uint32_t start = gread32(d), end = gread32(d + 4), zero = gread32(d + 16);
+        uint32_t n = end > start ? end - start : 0;
+        gaddr_t blk = gheap_calloc(1, n + zero + 16);
+        if (n) memcpy(g2h(blk), g2h(start), n);
+        gwrite32(arr + 4 * (uint32_t)i, blk);
+    }
+    gwrite32(t->teb + 0x2c, arr); // ThreadLocalStoragePointer
+}
+
 static void thread_enter(struct wthread *t, gaddr_t stack_lo, gaddr_t stack_hi) {
     self = t;
     cpu_set_thread_fs(t->teb);
     gwrite32(t->teb + 0x04, stack_hi); // StackBase
     gwrite32(t->teb + 0x08, stack_lo); // StackLimit
+    tls_setup_thread(t);
 }
 
 void win_thread_register_handle(uint32_t h, void *t);
@@ -141,7 +169,13 @@ static struct {
 static int nthandles;
 void win_thread_register_handle(uint32_t h, void *t) {
     pthread_mutex_lock(&thr_lock);
-    if (nthandles < 1024) thandles[nthandles].h = h, thandles[nthandles++].t = t;
+    // Handle values are reused after CloseHandle: the new owner replaces the old.
+    int i = 0;
+    while (i < nthandles && thandles[i].h != h) i++;
+    if (i < 1024) {
+        thandles[i].h = h, thandles[i].t = t;
+        if (i == nthandles) nthandles++;
+    }
     pthread_mutex_unlock(&thr_lock);
 }
 static struct wthread *thread_by_handle(uint32_t h) {
@@ -407,7 +441,8 @@ static const char *const host_dlls[] = {"kernel32.dll", "user32.dll",   "gdi32.d
                                         "wsock32.dll",  "ws2_32.dll",   "opengl32.dll", "ntdll.dll",    "version.dll",
                                         "imm32.dll",    "glu32.dll",    "shlwapi.dll",  "psapi.dll",    "hid.dll",
                                         "iphlpapi.dll", "dnsapi.dll",   "winhttp.dll",  "msacm32.dll",  "mswsock.dll",
-                                        "xinput1_3.dll", "msvcr90.dll", "msvcr100.dll", "steam.dll"};
+                                        "xinput1_3.dll", "msvcr90.dll", "msvcr100.dll", "steam.dll",
+                                        "dinput8.dll",  "d3d8.dll",     "d3d9.dll",     "dsound.dll"};
 #define NHOST (sizeof host_dlls / sizeof *host_dlls)
 static gaddr_t host_mod[NHOST];
 
@@ -495,6 +530,7 @@ static struct pe_image *load_pe_tree(const char *path) {
     if (!img) return NULL;
     pe_register(img);
     mods[nmods++] = img;
+    tls_register(img);
     const char *deps[64];
     int nd = pe_import_dlls(img, deps, 64);
     for (int i = 0; i < nd; i++) {
@@ -628,11 +664,12 @@ gaddr_t win_get_proc_address(gaddr_t hmod, const char *name, uint32_t ordinal) {
     int hi = host_index_of(hmod);
     if (hi < 0) return 0;
     gaddr_t a = host_proc(host_dlls[hi], name, ordinal);
-    if (!a && name) {
+    if (!a) {
         // Not implemented: a stub that reports the name when called. Packers
         // resolve all imports this way and give up on NULL.
         char full[512];
-        snprintf(full, sizeof full, "%s!%s", host_dlls[hi], name);
+        if (name) snprintf(full, sizeof full, "%s!%s", host_dlls[hi], name);
+        else snprintf(full, sizeof full, "%s!#%u", host_dlls[hi], ordinal);
         LOGI("win: GetProcAddress(%s): not implemented, returning a stub", full);
         a = hostsym_missing_stub(full);
     }
@@ -781,6 +818,7 @@ WAPI(kernel32, ExitProcess, 1) {
 }
 WAPI(kernel32, TerminateProcess, 2) {
     if (ARG(0) == 0xffffffff) {
+        LOGI("win: TerminateProcess(self, %u) from %#x", ARG(1), gread32(r->esp));
         fflush(NULL);
         _exit((int)ARG(1));
     }
@@ -859,6 +897,13 @@ static gaddr_t make_cmdline(int argc, char **argv) {
         strlcat(s, argv[i], cap + 1);
         if (q) strlcat(s, "\"", cap + 1);
     }
+    // parameters handed over by a starter program (ShellExecuteEx), as written
+    const char *tail = getenv("DXH_WIN_CMDLINE_TAIL");
+    if (tail && *tail) {
+        s = realloc(s, cap + strlen(tail) + 2);
+        strcat(s, " ");
+        strcat(s, tail);
+    }
     uint32_t wl = win_wlen_utf8(s) + 1;
     cmdline_w = gheap_alloc(wl * 2);
     win_put_wstr(cmdline_w, wl, s);
@@ -934,6 +979,8 @@ int win_main(int argc, char **argv) {
             LOGE("win: %s imports %s, which is neither a game DLL nor implemented", exe_img->name, deps[i]);
     }
     pe_bind_imports(exe_img, resolve_import);
+    tls_register(exe_img);
+    tls_setup_thread(self);
     init_pending();
 
     LOGI("win: starting %s at %#x", exe_img->name, exe_img->entry);

@@ -60,6 +60,9 @@ static uint32_t msg_time(void) {
 static int32_t cur_x, cur_y;
 
 static void post_to(uint32_t tid, uint32_t hwnd, uint32_t m, uint32_t w, uint32_t l) {
+    if (m == WM_ACTIVATE || m == WM_ACTIVATEAPP || m == WM_SETFOCUS || m == WM_KILLFOCUS)
+        LOGD("user32: post %s(%u) to window %#x", m == WM_ACTIVATE ? "WM_ACTIVATE" : m == WM_ACTIVATEAPP ? "WM_ACTIVATEAPP" :
+             m == WM_SETFOCUS ? "WM_SETFOCUS" : "WM_KILLFOCUS", w, hwnd);
     pthread_mutex_lock(&qlock);
     if (qtail - qhead < QCAP) queue[qtail++ % QCAP] = (struct msg){hwnd, m, w, l, msg_time(), cur_x, cur_y, tid};
     else LOGE("user32: message queue full, dropping %#x", m);
@@ -181,6 +184,10 @@ struct wnd {
     uint32_t tid; // creating thread
     WinWindow *ns;
     NSView *view;
+    // Fullscreen device with its own resolution: the guest sees a w x h window at 0,0 (the
+    // display mode), the host window is this rectangle of the screen; the picture is scaled.
+    bool scaled;
+    int32_t nx, ny, nw, nh;
 };
 
 #define MAX_WND 4096
@@ -210,6 +217,28 @@ static void origin(struct wnd *w, int32_t *x, int32_t *y) {
         *x += p->x, *y += p->y;
 }
 
+// Mouse positions between the host screen and what the guest takes for the screen
+// (they differ while a scaled fullscreen window is active; the picture keeps its aspect).
+static struct wnd *scaled_wnd(double *k, double *ox, double *oy) {
+    struct wnd *w = wnd_get(active_hwnd);
+    if (!w || !w->scaled || w->w <= 0 || w->h <= 0 || w->nw <= 0 || w->nh <= 0) return NULL;
+    *k = fmin((double)w->nw / w->w, (double)w->nh / w->h);
+    *ox = w->nx + (w->nw - w->w * *k) / 2, *oy = w->ny + (w->nh - w->h * *k) / 2;
+    return w;
+}
+static void host_to_guest(int32_t *x, int32_t *y) {
+    double k, ox, oy;
+    struct wnd *w = scaled_wnd(&k, &ox, &oy);
+    if (!w) return;
+    *x = w->x + (int32_t)lround((*x - ox) / k), *y = w->y + (int32_t)lround((*y - oy) / k);
+}
+static void guest_to_host(int32_t *x, int32_t *y) {
+    double k, ox, oy;
+    struct wnd *w = scaled_wnd(&k, &ox, &oy);
+    if (!w) return;
+    *x = (int32_t)lround(ox + (*x - w->x) * k), *y = (int32_t)lround(oy + (*y - w->y) * k);
+}
+
 static uint32_t call_proc(uint32_t proc, uint32_t hwnd, uint32_t m, uint32_t w, uint32_t l) {
     uint32_t a[4] = {hwnd, m, w, l};
     return (uint32_t)cpu_call(proc, 4, a);
@@ -226,6 +255,31 @@ uint32_t win_send_message(uint32_t hwnd, uint32_t m, uint32_t wp, uint32_t lp) {
 
 static void send_size(struct wnd *w) { wsend(w->hwnd, WM_SIZE, 0, (uint32_t)(w->h & 0xffff) << 16 | (w->w & 0xffff)); }
 static void send_move(struct wnd *w) { wsend(w->hwnd, WM_MOVE, 0, (uint32_t)(w->y & 0xffff) << 16 | (w->x & 0xffff)); }
+
+// DXH_WIN_BACKGROUND=1 (tests while the machine is in use): windows do not take the focus
+// and the game is told it is active all the time.
+static bool background_test(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("DXH_WIN_BACKGROUND") && atoi(getenv("DXH_WIN_BACKGROUND")) > 0;
+    return on;
+}
+
+// Activation messages are sent, not posted, as on Windows: a game that empties its queue
+// without dispatching (Invisible War while it starts) would lose them and stay inactive.
+static void activation(uint32_t hwnd, bool on) {
+    void (*deliver)(uint32_t, uint32_t, uint32_t, uint32_t) = post;
+    if (win_thread_id() == window_tid(hwnd)) deliver = (void (*)(uint32_t, uint32_t, uint32_t, uint32_t))wsend;
+    LOGI("user32: window %#x %s", hwnd, on ? "activated" : "deactivated (a game may pause until it is active again)");
+    if (on) {
+        deliver(hwnd, WM_ACTIVATEAPP, 1, 0);
+        deliver(hwnd, WM_ACTIVATE, 1, 0);
+        deliver(hwnd, WM_SETFOCUS, 0, 0);
+    } else {
+        deliver(hwnd, WM_ACTIVATE, 0, 0);
+        deliver(hwnd, WM_KILLFOCUS, 0, 0);
+        deliver(hwnd, WM_ACTIVATEAPP, 0, 0);
+    }
+}
 
 @interface WinView : NSView
 @property uint32_t hwnd;
@@ -252,6 +306,10 @@ static void send_move(struct wnd *w) { wsend(w->hwnd, WM_MOVE, 0, (uint32_t)(w->
     if (!w) return;
     NSRect c = [self contentRectForFrameRect:self.frame];
     int nw = (int)c.size.width, nh = (int)c.size.height;
+    if (w->scaled) {
+        w->nw = nw, w->nh = nh;
+        return;
+    }
     if (nw != w->w || nh != w->h) {
         w->w = nw, w->h = nh;
         extern void win_gl_view_resized(uint32_t hwnd);
@@ -263,18 +321,17 @@ static void send_move(struct wnd *w) { wsend(w->hwnd, WM_MOVE, 0, (uint32_t)(w->
     struct wnd *w = wnd_get(self.hwnd);
     if (!w) return;
     NSRect c = [self contentRectForFrameRect:self.frame];
-    w->x = (int)c.origin.x, w->y = screen_h() - (int)(c.origin.y + c.size.height);
+    int x = (int)c.origin.x, y = screen_h() - (int)(c.origin.y + c.size.height);
+    if (w->scaled) w->nx = x, w->ny = y;
+    else w->x = x, w->y = y;
 }
 - (void)windowDidBecomeKey:(NSNotification *)n {
     active_hwnd = focus_hwnd = self.hwnd;
-    post(self.hwnd, WM_ACTIVATEAPP, 1, 0);
-    post(self.hwnd, WM_ACTIVATE, 1, 0);
-    post(self.hwnd, WM_SETFOCUS, 0, 0);
+    activation(self.hwnd, true);
 }
 - (void)windowDidResignKey:(NSNotification *)n {
-    post(self.hwnd, WM_ACTIVATE, 0, 0);
-    post(self.hwnd, WM_KILLFOCUS, 0, 0);
-    post(self.hwnd, WM_ACTIVATEAPP, 0, 0);
+    if (background_test()) return;
+    activation(self.hwnd, false);
 }
 @end
 
@@ -282,6 +339,13 @@ void *win_hwnd_view(uint32_t hwnd) {
     struct wnd *w = wnd_get(hwnd);
     while (w && !w->view && (w->style & WS_CHILD)) w = wnd_get(w->parent); // children draw into the top-level view
     return w ? (__bridge void *)w->view : NULL;
+}
+// Size of the window on the host screen (points).
+bool win_hwnd_host_size(uint32_t hwnd, int *cw, int *ch) {
+    struct wnd *w = wnd_get(hwnd);
+    if (!w) return false;
+    *cw = w->scaled ? w->nw : w->w, *ch = w->scaled ? w->nh : w->h;
+    return true;
 }
 bool win_hwnd_size(uint32_t hwnd, int *cw, int *ch) {
     struct wnd *w = wnd_get(hwnd);
@@ -293,6 +357,7 @@ bool win_hwnd_size(uint32_t hwnd, int *cw, int *ch) {
 static void ns_frame(struct wnd *w) {
     if (!w->ns) return;
     NSRect c = NSMakeRect(w->x, screen_h() - w->y - w->h, w->w > 0 ? w->w : 1, w->h > 0 ? w->h : 1);
+    if (w->scaled) c = NSMakeRect(w->nx, screen_h() - w->ny - w->nh, w->nw, w->nh);
     [w->ns setFrame:[w->ns frameRectForContentRect:c] display:YES];
 }
 
@@ -303,6 +368,7 @@ static void ensure_ns(struct wnd *w) {
         sm = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable;
     if (w->style & WS_THICKFRAME) sm |= NSWindowStyleMaskResizable;
     NSRect c = NSMakeRect(w->x, screen_h() - w->y - w->h, w->w > 0 ? w->w : 640, w->h > 0 ? w->h : 480);
+    if (w->scaled) c = NSMakeRect(w->nx, screen_h() - w->ny - w->nh, w->nw, w->nh);
     WinWindow *ns = [[WinWindow alloc] initWithContentRect:c styleMask:sm backing:NSBackingStoreBuffered defer:NO];
     ns.hwnd = w->hwnd;
     ns.delegate = ns;
@@ -441,8 +507,13 @@ void win_show_window(uint32_t hwnd, int cmd) {
     if (w->style & WS_CHILD) return;
     if (show) {
         ensure_ns(w);
-        [NSApp activateIgnoringOtherApps:YES];
-        [w->ns makeKeyAndOrderFront:nil];
+        if (background_test()) {
+            [w->ns orderBack:nil];
+            activation(hwnd, true);
+        } else {
+            [NSApp activateIgnoringOtherApps:YES];
+            [w->ns makeKeyAndOrderFront:nil];
+        }
         active_hwnd = focus_hwnd = hwnd;
     } else if (w->ns)
         [w->ns orderOut:nil];
@@ -485,6 +556,18 @@ static void set_pos(struct wnd *w, int32_t x, int32_t y, int32_t cw, int32_t ch,
     }
     if (moved) send_move(w);
 }
+
+// Direct3D fullscreen devices: the guest gets a window of the display mode's size at 0,0;
+// on the host it covers the rectangle x, y, cw, ch of the screen.
+void win_set_fullscreen(uint32_t hwnd, int mode_w, int mode_h, int x, int y, int cw, int ch) {
+    struct wnd *w = wnd_get(hwnd);
+    if (!w) return;
+    w->scaled = true;
+    w->nx = x, w->ny = y, w->nw = cw, w->nh = ch;
+    ns_frame(w);
+    set_pos(w, 0, 0, mode_w, mode_h, true, true);
+}
+void win_screen_size(int *w, int *h) { *w = screen_w(), *h = screen_h(); }
 
 // SetWindowPos(hwnd, after, x, y, cx, cy, flags)
 WAPI(user32, SetWindowPos, 7) {
@@ -869,9 +952,77 @@ static uint32_t mouse_keys(void) {
     return k;
 }
 
+// --- DirectInput mouse (dinput.c) ---------------------------------------------------------------------------------
+// Movement since the last read and a queue of events (offsets as in DIMOUSESTATE: 0 x, 4 y,
+// 8 wheel, 12.. buttons). The mouse is captured (cursor hidden, movement not bound to the
+// screen) while a DirectInput mouse is acquired and Direct3D's cursor is hidden.
+struct win_di_event {
+    uint32_t ofs, data, time, seq;
+};
+static struct win_di_event di_q[512];
+static int di_qn;
+static uint32_t di_seq;
+static int32_t di_dx, di_dy, di_dz;
+static double di_fx, di_fy;
+static uint8_t di_buttons[8];
+static bool di_acquired, d3d_cursor_hidden = true, di_hid_cursor;
+static uint32_t msg_time(void);
+
+static void di_event(uint32_t ofs, int32_t data) {
+    if (!di_acquired) return;
+    if (di_qn == 512) memmove(di_q, di_q + 1, sizeof *di_q * (size_t)--di_qn);
+    di_q[di_qn++] = (struct win_di_event){ofs, (uint32_t)data, msg_time(), di_seq++};
+}
+static void di_move(double dx, double dy) {
+    di_fx += dx, di_fy += dy;
+    int32_t ix = (int32_t)di_fx, iy = (int32_t)di_fy; // whole counts; the rest stays for the next event
+    di_fx -= ix, di_fy -= iy;
+    di_dx += ix, di_dy += iy;
+    if (ix) di_event(0, ix);
+    if (iy) di_event(4, iy);
+}
+static void di_button(int b, bool down) {
+    if (b < 0 || b > 7) return;
+    di_buttons[b] = down ? 0x80 : 0;
+    di_event(12 + (uint32_t)b, down ? 0x80 : 0);
+}
+static void update_relative(void);
+void win_di_mouse_acquire(bool on) {
+    di_acquired = on;
+    if (!on) di_qn = 0, di_dx = di_dy = di_dz = 0;
+    update_relative();
+}
+void win_d3d_cursor(bool shown) {
+    d3d_cursor_hidden = !shown;
+    update_relative();
+}
+// Movement since the last call and the button states (0x80: down).
+void win_di_mouse_state(int32_t *dx, int32_t *dy, int32_t *dz, uint8_t buttons[8]) {
+    *dx = di_dx, *dy = di_dy, *dz = di_dz;
+    di_dx = di_dy = di_dz = 0;
+    memcpy(buttons, di_buttons, 8);
+}
+// Queued events, oldest first; returns how many were copied.
+int win_di_mouse_events(struct win_di_event *out, int max, bool peek) {
+    int n = di_qn < max ? di_qn : max;
+    if (out) memcpy(out, di_q, sizeof *di_q * (size_t)n);
+    if (!peek) {
+        memmove(di_q, di_q + n, sizeof *di_q * (size_t)(di_qn - n));
+        di_qn -= n;
+    }
+    return n;
+}
+
 static void update_relative(void) {
     struct wnd *w = wnd_get(active_hwnd);
-    bool want = cursor_count < 0 && w && w->ns && w->ns.isKeyWindow;
+    bool key = w && w->ns && w->ns.isKeyWindow;
+    bool capture = di_acquired && d3d_cursor_hidden && key;
+    bool want = (cursor_count < 0 && key) || capture;
+    if (capture != di_hid_cursor) {
+        di_hid_cursor = capture;
+        if (capture) [NSCursor hide];
+        else [NSCursor unhide];
+    }
     if (want != relative_mouse) {
         relative_mouse = want;
         CGAssociateMouseAndMouseCursorPosition(!want);
@@ -889,6 +1040,7 @@ static void mouse_msg(NSEvent *e, uint32_t m, uint32_t wp_extra) {
     } else {
         NSPoint p = [NSEvent mouseLocation];
         cur_x = (int32_t)p.x, cur_y = screen_h() - (int32_t)p.y;
+        host_to_guest(&cur_x, &cur_y);
     }
     int32_t ox, oy;
     origin(w, &ox, &oy);
@@ -941,17 +1093,22 @@ static void handle_event(NSEvent *e) {
     case NSEventTypeMouseMoved:
     case NSEventTypeLeftMouseDragged:
     case NSEventTypeRightMouseDragged:
-    case NSEventTypeOtherMouseDragged: mouse_msg(e, WM_MOUSEMOVE, 0); break;
-    case NSEventTypeLeftMouseDown: mouse_msg(e, WM_LBUTTONDOWN, 1); break;
-    case NSEventTypeLeftMouseUp: mouse_msg(e, WM_LBUTTONUP, 0); break;
-    case NSEventTypeRightMouseDown: mouse_msg(e, WM_RBUTTONDOWN, 2); break;
-    case NSEventTypeRightMouseUp: mouse_msg(e, WM_RBUTTONUP, 0); break;
-    case NSEventTypeOtherMouseDown: mouse_msg(e, WM_MBUTTONDOWN, 0x10); break;
-    case NSEventTypeOtherMouseUp: mouse_msg(e, WM_MBUTTONUP, 0); break;
+    case NSEventTypeOtherMouseDragged:
+        di_move(e.deltaX, e.deltaY);
+        mouse_msg(e, WM_MOUSEMOVE, 0);
+        break;
+    case NSEventTypeLeftMouseDown: di_button(0, true), mouse_msg(e, WM_LBUTTONDOWN, 1); break;
+    case NSEventTypeLeftMouseUp: di_button(0, false), mouse_msg(e, WM_LBUTTONUP, 0); break;
+    case NSEventTypeRightMouseDown: di_button(1, true), mouse_msg(e, WM_RBUTTONDOWN, 2); break;
+    case NSEventTypeRightMouseUp: di_button(1, false), mouse_msg(e, WM_RBUTTONUP, 0); break;
+    case NSEventTypeOtherMouseDown: di_button((int)e.buttonNumber, true), mouse_msg(e, WM_MBUTTONDOWN, 0x10); break;
+    case NSEventTypeOtherMouseUp: di_button((int)e.buttonNumber, false), mouse_msg(e, WM_MBUTTONUP, 0); break;
     case NSEventTypeScrollWheel: {
         double dy = e.hasPreciseScrollingDeltas ? e.scrollingDeltaY / 10.0 : e.scrollingDeltaY;
         int32_t delta = (int32_t)lround(dy * 120);
         if (!delta) break;
+        di_dz += delta;
+        di_event(8, delta);
         uint32_t target = active_hwnd ? active_hwnd : h;
         post(target, WM_MOUSEWHEEL, (uint32_t)(delta & 0xffff) << 16 | mouse_keys(),
              (uint32_t)(cur_y & 0xffff) << 16 | (cur_x & 0xffff));
@@ -961,8 +1118,11 @@ static void handle_event(NSEvent *e) {
     }
 }
 
-// DXH_WIN_INPUT="<sec>:key:<vk>,<sec>:click:<x>:<y>,<sec>:text:<chars>,...": synthetic
-// input to the active window, seconds after the first message pump (testing).
+// DXH_WIN_INPUT="<sec>:key:<vk>,<sec>:click:<x>:<y>,<sec>:text:<chars>,<sec>:move:<dx>:<dy>,
+// <sec>:down:<vk>,<sec>:up:<vk>,<sec>:button:<n>:<0|1>,...": synthetic input to the active
+// window, seconds after the first message pump (testing). move and button are DirectInput
+// mouse input. A game that restarts itself (DXH_WIN_GEN counts the program starts, the first
+// is 0) reads DXH_WIN_INPUT_<n> from its third program on.
 static void scripted_input(void) {
     static const char *script;
     static bool init;
@@ -970,7 +1130,10 @@ static void scripted_input(void) {
     static size_t pos;
     if (!init) {
         init = true;
-        script = getenv("DXH_WIN_INPUT");
+        int gen = getenv("DXH_WIN_GEN") ? atoi(getenv("DXH_WIN_GEN")) : 0;
+        char name[32];
+        snprintf(name, sizeof name, gen >= 2 ? "DXH_WIN_INPUT_%d" : "DXH_WIN_INPUT", gen);
+        script = getenv(name);
         t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     }
     if (!script || !script[pos]) return;
@@ -1008,6 +1171,18 @@ static void scripted_input(void) {
         post(h, WM_MOUSEMOVE, 0, lp);
         post(h, WM_LBUTTONDOWN, 1, lp);
         post(h, WM_LBUTTONUP, 0, lp);
+    } else if (!strncmp(buf, "move:", 5)) {
+        int dx = 0, dy = 0;
+        sscanf(buf + 5, "%d:%d", &dx, &dy);
+        di_move(dx, dy);
+    } else if (!strncmp(buf, "button:", 7)) {
+        int b = 0, down = 0;
+        sscanf(buf + 7, "%d:%d", &b, &down);
+        di_button(b, down);
+    } else if (!strncmp(buf, "down:", 5)) {
+        key_msg(h, (uint8_t)strtoul(buf + 5, NULL, 0), true, false);
+    } else if (!strncmp(buf, "up:", 3)) {
+        key_msg(h, (uint8_t)strtoul(buf + 3, NULL, 0), false, false);
     } else if (!strncmp(buf, "text:", 5)) {
         for (const char *c = buf + 5; *c; c++) post(h, WM_CHAR, (uint8_t)*c, 1);
     }
@@ -1156,9 +1331,14 @@ WAPI(user32, PeekMessageW, 5) {
     RET(peek(ARG(0), ARG(1), ARG(2), ARG(3), ARG(4) & 1));
 }
 static uint32_t get_message(struct guest_regs *r) {
-    for (;;) {
+    for (int waited = 0;; waited++) {
         pump(0);
         if (peek(ARG(0), ARG(1), ARG(2), ARG(3), true)) return gread32(ARG(0) + 4) != WM_QUIT;
+        // A game that blocks here for seconds looks hung: say where it waits.
+        if (waited == 300)
+            LOGI("user32: GetMessage waits for 3 s (called from %#x, stack %#x %#x %#x %#x, active window %#x)",
+                 gread32(r->esp), gread32(r->esp + 20), gread32(r->esp + 24), gread32(r->esp + 28), gread32(r->esp + 32),
+                 active_hwnd);
         pump(0.01);
     }
 }
@@ -1306,13 +1486,18 @@ WAPI(user32, ShowCursor, 1) {
 }
 WAPI(user32, SetCursorPos, 2) {
     cur_x = ARGI(0), cur_y = ARGI(1);
-    if (!relative_mouse) CGWarpMouseCursorPosition(CGPointMake(cur_x, cur_y));
+    if (!relative_mouse) {
+        int32_t hx = cur_x, hy = cur_y;
+        guest_to_host(&hx, &hy);
+        CGWarpMouseCursorPosition(CGPointMake(hx, hy));
+    }
     RET(1);
 }
 WAPI(user32, GetCursorPos, 1) {
     if (!relative_mouse && !scripted_cursor) {
         NSPoint p = [NSEvent mouseLocation];
         cur_x = (int32_t)p.x, cur_y = screen_h() - (int32_t)p.y;
+        host_to_guest(&cur_x, &cur_y);
     }
     gwrite32(ARG(0), (uint32_t)cur_x);
     gwrite32(ARG(0) + 4, (uint32_t)cur_y);
@@ -1617,6 +1802,12 @@ WAPI_C(user32, wsprintfW) { RET(wsprintf_impl(r, true)); }
 
 // --- init ------------------------------------------------------------------------------------------------------------
 void win_user_init(void) {
+    // Tests: a game that starts itself again (a new process) is found through this file.
+    const char *pidfile = getenv("DXH_PIDFILE");
+    if (pidfile && *pidfile) {
+        FILE *f = fopen(pidfile, "w");
+        if (f) fprintf(f, "%d\n", (int)getpid()), fclose(f);
+    }
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
     NSMenu *bar = [[NSMenu alloc] init];

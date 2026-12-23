@@ -64,9 +64,30 @@ static void crash_dumps(void) {
     }
 }
 
+// DXH_CRASH_SAVE=addr:len:file: guest memory written to a file in the crash
+// report (an unpacked image for a disassembler; unmapped pages as zeros)
+static void crash_save(void) {
+    const char *spec = getenv("DXH_CRASH_SAVE");
+    if (!spec) return;
+    char *end;
+    uint32_t a = (uint32_t)strtoul(spec, &end, 0), n = 0;
+    if (*end == ':') n = (uint32_t)strtoul(end + 1, &end, 0);
+    if (*end != ':' || !n) return;
+    FILE *f = fopen(end + 1, "wb");
+    if (!f) return;
+    static const uint8_t zeros[4096];
+    for (uint32_t o = 0; o < n; o += 4096) {
+        uint32_t len = n - o < 4096 ? n - o : 4096;
+        fwrite(gmem_is_mapped(a + o, len) ? g2h(a + o) : (const void *)zeros, 1, len, f);
+    }
+    fclose(f);
+    LOGE("  saved %#x+%#x to %s", a, n, end + 1);
+}
+
 static void guest_backtrace(uint32_t esp, uint32_t ebp) {
     char buf[256];
     crash_dumps();
+    crash_save();
     if (readable(esp) && readable(esp + 60)) {
         LOGE("stack at esp:");
         for (int i = 0; i < 16; i += 4)

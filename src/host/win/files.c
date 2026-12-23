@@ -94,6 +94,10 @@ char *win_host_path(const char *w) {
             p += 2;
         }
         if (*p != '\\' && *p != '/') out[n++] = '/', out[n] = 0; // "C:file" = relative to the root
+    } else if ((p[0] == '\\' && p[1] != '\\') || (p[0] == '/' && access(p, F_OK) != 0)) {
+        // "\Content\x": the root of the current drive (a host path is left alone)
+        strlcpy(out, win_game_root(), sizeof out);
+        n = strlen(out);
     }
     for (; *p && n + 1 < sizeof out; p++) out[n++] = *p == '\\' ? '/' : *p;
     out[n] = 0;
@@ -538,6 +542,15 @@ WAPI(kernel32, GetFullPathNameW, 4) { RET(full_path(win_wstr(ARG(0)), ARG(1), AR
 WAPI(kernel32, GetDriveTypeA, 1) { RET(3); } // DRIVE_FIXED
 WAPI(kernel32, GetDriveTypeW, 1) { RET(3); }
 WAPI(kernel32, GetLogicalDrives, 0) { RET(1u << 2); } // C:
+// GetVolumeInformation(root, name, name size, *serial, *max component length, *flags, fs name, fs name size)
+WAPI(kernel32, GetVolumeInformationA, 8) {
+    if (ARG(1) && ARG(2)) gwrite8(ARG(1), 0);
+    if (ARG(3)) gwrite32(ARG(3), 0x4e455244);
+    if (ARG(4)) gwrite32(ARG(4), 255);
+    if (ARG(5)) gwrite32(ARG(5), 0x3); // case sensitive search, case preserved names
+    if (ARG(6) && ARG(7) >= 5) memcpy(g2h(ARG(6)), "NTFS", 5);
+    RET(1);
+}
 
 // GetDiskFreeSpace(root, *sectorsPerCluster, *bytesPerSector, *freeClusters, *totalClusters)
 static uint32_t disk_free(gaddr_t spc, gaddr_t bps, gaddr_t fc, gaddr_t tc) {
